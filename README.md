@@ -68,7 +68,7 @@ backend/              Go API (Gin), migrations, Dockerfile
   cmd/migrate         applies goose migrations, then exits
   cmd/seed            inserts demo data (idempotent)
   internal/api        routes, handlers, middleware
-  internal/store      plain SQL (database/sql)
+  internal/store      data access with GORM (schema owned by goose migrations)
   internal/report     budget rules: pure functions, unit-tested
   internal/auth       bcrypt + JWT
   migrations          SQL migrations embedded in the binary
@@ -104,6 +104,8 @@ Useful commands:
 
 ```bash
 cd backend && go test ./...          # unit tests (no DB needed)
+# store against the compose MySQL (run from backend/, compose up first):
+DB_HOST=localhost DB_PORT=3307 DB_USER=spendly DB_PASSWORD=spendly-local DB_NAME=spendly go test -tags integration ./internal/store/
 cd web && npm run build              # type-check + production build
 docker compose logs -f api           # JSON request logs
 docker compose down -v               # stop and wipe local data

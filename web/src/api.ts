@@ -65,6 +65,9 @@ export const api = {
   listBudgets: () => request<{ budgets: Budget[] }>('GET', '/budgets').then((r) => r.budgets),
   putBudget: (category: string, amount: number) =>
     request<Budget>('PUT', `/budgets/${encodeURIComponent(category)}`, { amount }),
+  // Rename and/or change the amount; expenses in the old category move with it.
+  renameBudget: (from: string, to: string, amount: number) =>
+    request<Budget & { moved_expenses: number }>('PATCH', `/budgets/${encodeURIComponent(from)}`, { category: to, amount }),
   deleteBudget: (category: string) =>
     request<void>('DELETE', `/budgets/${encodeURIComponent(category)}`),
 

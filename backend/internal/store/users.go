@@ -2,49 +2,38 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
+
+	"gorm.io/gorm"
 )
 
+// User maps to the users table (GORM pluralises the struct name).
 type User struct {
-	ID           uint64
+	ID           uint64 `gorm:"primaryKey"`
 	Email        string
 	PasswordHash string
 	CreatedAt    time.Time
 }
 
 func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (User, error) {
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (email, password_hash) VALUES (?, ?)`, email, passwordHash)
-	if isDuplicateKey(err) {
+	u := User{Email: email, PasswordHash: passwordHash}
+	err := s.db.WithContext(ctx).Create(&u).Error
+	if errors.Is(err, gorm.ErrDuplicatedKey) { // UNIQUE (email)
 		return User{}, ErrEmailTaken
 	}
-	if err != nil {
-		return User{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return User{}, err
-	}
-	return s.GetUserByID(ctx, uint64(id))
+	return u, err
 }
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	return s.getUser(ctx, `WHERE email = ?`, email)
+	var u User
+	// Take = LIMIT 1 without the ORDER BY that First would add.
+	err := s.db.WithContext(ctx).Where("email = ?", email).Take(&u).Error
+	return u, notFound(err)
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id uint64) (User, error) {
-	return s.getUser(ctx, `WHERE id = ?`, id)
-}
-
-func (s *Store) getUser(ctx context.Context, where string, arg any) (User, error) {
 	var u User
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, email, password_hash, created_at FROM users `+where, arg,
-	).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
-	}
-	return u, err
+	err := s.db.WithContext(ctx).Where("id = ?", id).Take(&u).Error
+	return u, notFound(err)
 }

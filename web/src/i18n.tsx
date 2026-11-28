@@ -93,6 +93,7 @@ function errorKey(message: string): MessageKey | null {
   if (m.includes('bearer token') || m.includes('expired token') || m.includes('no longer exists')) return 'err.session'
   if (m.startsWith('invalid expense') || m.includes('category must')) return 'err.invalidExpense'
   if (m.includes('amount must be') || m.includes('whole number of yen')) return 'common.amountError'
+  if (m.includes('budget with that category already exists')) return 'err.budgetExists'
   if (m.includes('not found')) return 'err.notFound'
   if (m.includes('internal error') || /request failed \(5\d\d\)/.test(m)) return 'err.server'
   if (m.includes('failed to fetch') || m.includes('networkerror')) return 'err.network'

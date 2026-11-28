@@ -1,6 +1,9 @@
 import { useState, type FormEvent } from 'react'
+import { Link } from 'react-router'
 import { api, errorMessage } from '../api'
 import { useMonth } from '../components/Layout'
+import { CategoryInput } from '../components/CategoryInput'
+import { SelectInput } from '../components/SelectInput'
 import { YenInput } from '../components/YenInput'
 import {
   buttonClass, Card, EmptyState, ErrorBanner, Field, ghostButtonClass, inputClass, PageHeader, quietButtonClass, Spinner,
@@ -25,8 +28,10 @@ export function Expenses() {
   const [expenses, budgets] = data ?? [[], []]
   const income = sum(expenses.filter((e) => e.type === 'INCOME'))
   const spent = sum(expenses.filter((e) => e.type === 'EXPENSE'))
-  // Suggest categories the user already uses, so "Food" and "food" don't split.
-  const categories = [...new Set([...budgets.map((b) => b.category), ...expenses.map((e) => e.category)])].sort()
+  // An expense must belong to a budget, so its category is picked from the budgets.
+  // Income has no budget, so it stays free text, suggested from past income.
+  const budgetCategories = budgets.map((b) => b.category).sort()
+  const incomeCategories = [...new Set(expenses.filter((e) => e.type === 'INCOME').map((e) => e.category))].sort()
 
   async function onDelete(e: Expense) {
     if (!confirm(t('exp.confirmDelete', { name: e.memo || e.category, amount: formatYen(e.amount, locale) }))) return
@@ -49,7 +54,8 @@ export function Expenses() {
             key={editing ? `edit-${editing.id}` : `new-${month}-${formVersion}`}
             month={month}
             editing={editing}
-            categories={categories}
+            budgetCategories={budgetCategories}
+            incomeCategories={incomeCategories}
             onDone={() => {
               setEditing(null)
               setFormVersion((v) => v + 1)
@@ -130,12 +136,13 @@ function sum(list: Expense[]) {
 interface FormProps {
   month: string
   editing: Expense | null
-  categories: string[]
+  budgetCategories: string[]
+  incomeCategories: string[]
   onDone: () => void
   onCancel: () => void
 }
 
-function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps) {
+function ExpenseForm({ month, editing, budgetCategories, incomeCategories, onDone, onCancel }: FormProps) {
   const [type, setType] = useState<ExpenseType>(editing?.type ?? 'EXPENSE')
   // New entries default to today when viewing the current month, else the 1st.
   const [date, setDate] = useState(editing?.date ?? (month === currentMonth() ? today() : `${month}-01`))
@@ -146,11 +153,28 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
   const [busy, setBusy] = useState(false)
   const { t } = useT()
 
+  // Switching Expense <-> Income clears the category: the two lists differ.
+  // Switching back to the entry's own type while editing restores its category.
+  function changeType(next: ExpenseType) {
+    if (next === type) return
+    setType(next)
+    setCategory(editing && editing.type === next ? editing.category : '')
+  }
+
+  // Editing an old expense whose category has no budget (e.g. seed "Books"):
+  // keep it selectable so the form still works, labelled "(no budget)".
+  const orphan = type === 'EXPENSE' && category !== '' && !budgetCategories.includes(category)
+  const needsBudget = type === 'EXPENSE' && budgetCategories.length === 0 && !orphan
+
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     const yen = Number(amount)
     if (!Number.isInteger(yen) || yen <= 0) {
       setError(t('common.amountError'))
+      return
+    }
+    if (!category.trim()) {
+      setError(t('exp.pickCategory'))
       return
     }
     const input: ExpenseInput = { date, type, category: category.trim(), amount: yen, memo: memo.trim() }
@@ -172,7 +196,7 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
 
       <div className="segmented" role="group" aria-label={t('exp.entryType')}>
         {(['EXPENSE', 'INCOME'] as const).map((kind) => (
-          <button key={kind} type="button" aria-pressed={type === kind} onClick={() => setType(kind)}>
+          <button key={kind} type="button" aria-pressed={type === kind} onClick={() => changeType(kind)}>
             {kind === 'EXPENSE' ? t('exp.typeExpense') : t('exp.typeIncome')}
           </button>
         ))}
@@ -183,12 +207,35 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
           className={`${inputClass} input--figure`} value={amount} onValueChange={setAmount} />
       </Field>
       <Field label={t('exp.category')}>
-        <input list="categories" required maxLength={50} placeholder="Food" name="category" autoComplete="off"
-          className={inputClass} value={category} onChange={(e) => setCategory(e.target.value)} />
-        <datalist id="categories">
-          {categories.map((c) => <option key={c} value={c} />)}
-        </datalist>
+        {type === 'EXPENSE' ? (
+          <SelectInput
+            className={inputClass}
+            value={category}
+            onChange={setCategory}
+            disabled={needsBudget}
+            placeholder={t('exp.pickCategory')}
+            options={[
+              ...budgetCategories.map((c) => ({ value: c, label: c })),
+              ...(orphan ? [{ value: category, label: t('exp.noBudgetSuffix', { name: category }) }] : []),
+            ]}
+          />
+        ) : (
+          <CategoryInput name="category" required className={inputClass} value={category} onChange={setCategory} known={incomeCategories} />
+        )}
       </Field>
+      {needsBudget && (
+        <p className="hint-box">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <circle cx="8" cy="8" r="6.5" />
+            <path d="M8 7.2v4M8 4.8v.1" strokeLinecap="round" />
+          </svg>
+          <span>
+            {t('exp.needBudget').split('{link}')[0]}
+            <Link to="/budgets" className="link font-semibold">{t('exp.needBudgetLink')}</Link>
+            {t('exp.needBudget').split('{link}')[1]}
+          </span>
+        </p>
+      )}
       <Field label={t('exp.date')}>
         <input type="date" required name="date" className={`${inputClass} input--figure`} value={date}
           onChange={(e) => setDate(e.target.value)} />
@@ -199,7 +246,7 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
       </Field>
 
       <div className="flex gap-3">
-        <button type="submit" disabled={busy} aria-busy={busy} className={`${buttonClass} flex-1`}>
+        <button type="submit" disabled={busy || needsBudget} aria-busy={busy} className={`${buttonClass} flex-1`}>
           {busy ? t('exp.saving') : editing ? t('exp.saveChanges') : t('exp.add')}
         </button>
         {editing && (

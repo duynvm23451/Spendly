@@ -54,7 +54,11 @@ func run(logger *slog.Logger) error {
 	defer db.Close()
 
 	gin.SetMode(gin.ReleaseMode)
-	router := api.NewRouter(store.New(db), auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL), logger)
+	st, err := store.New(db)
+	if err != nil {
+		return err
+	}
+	router := api.NewRouter(st, auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL), logger)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

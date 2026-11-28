@@ -21,6 +21,13 @@ export function Budgets() {
     reload()
   }
 
+  // Rename (and set the amount) in one call; the server moves the expenses too.
+  async function rename(from: string, to: string, amount: number) {
+    setActionError(null)
+    await api.renameBudget(from, to, amount)
+    reload()
+  }
+
   async function remove(category: string) {
     if (!confirm(t('bud.confirmRemove', { category }))) return
     try {
@@ -66,7 +73,7 @@ export function Budgets() {
                 </thead>
                 <tbody>
                   {budgets.map((b) => (
-                    <BudgetRow key={b.category} budget={b} onSave={save} onDelete={remove} />
+                    <BudgetRow key={b.category} budget={b} onSave={save} onRename={rename} onDelete={remove} />
                   ))}
                 </tbody>
               </table>
@@ -103,8 +110,9 @@ function NewBudgetForm({ onSave }: { onSave: (category: string, amount: number) 
       <h2>{t('bud.formTitle')}</h2>
       <ErrorBanner message={error} />
       <Field label={t('bud.category')}>
-        <input required maxLength={50} placeholder="Food" name="category" autoComplete="off" className={inputClass}
-          value={category} onChange={(e) => setCategory(e.target.value)} />
+        {/* Budgets are where categories are created, so this one is typed freely. */}
+        <input required maxLength={50} name="category" autoComplete="off" className={inputClass}
+          placeholder={t('cat.presets').split('|')[0]} value={category} onChange={(e) => setCategory(e.target.value)} />
       </Field>
       <Field label={t('bud.limit')}>
         <YenInput required placeholder="40,000" name="amount"
@@ -118,54 +126,81 @@ function NewBudgetForm({ onSave }: { onSave: (category: string, amount: number) 
 interface RowProps {
   budget: Budget
   onSave: (category: string, amount: number) => Promise<void>
+  onRename: (from: string, to: string, amount: number) => Promise<void>
   onDelete: (category: string) => void
 }
 
-function BudgetRow({ budget, onSave, onDelete }: RowProps) {
+function BudgetRow({ budget, onSave, onRename, onDelete }: RowProps) {
   const [editing, setEditing] = useState(false)
+  const [name, setName] = useState(budget.category)
   const [amount, setAmount] = useState(String(budget.amount))
   const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
   const { t, locale } = useT()
+
+  function cancel() {
+    setEditing(false)
+    setName(budget.category)
+    setAmount(String(budget.amount))
+    setError(null)
+  }
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     const yen = Number(amount)
     if (!Number.isInteger(yen) || yen <= 0) return setError(t('bud.wholeYen'))
+    const to = name.trim()
+    if (!to) return setError(t('err.invalidExpense'))
+    const renaming = to !== budget.category
+    // Renaming touches past expenses too, so it asks first. A plain amount change doesn't.
+    if (renaming && !confirm(t('bud.confirmRename', { from: budget.category, to }))) return
+    setBusy(true)
     try {
-      await onSave(budget.category, yen)
+      await (renaming ? onRename(budget.category, to, yen) : onSave(budget.category, yen))
       setEditing(false)
       setError(null)
     } catch (err) {
       setError(errorMessage(err))
+    } finally {
+      setBusy(false)
     }
   }
 
-  return (
-    <tr data-current={editing}>
-      <td className="font-medium text-ink">{budget.category}</td>
-      {editing ? (
-        <td colSpan={2} className="wide">
-          <form onSubmit={onSubmit} className="flex flex-wrap items-center justify-end gap-3">
-            <YenInput autoFocus aria-label={t('bud.limitAria', { category: budget.category })}
+  if (editing) {
+    return (
+      <tr data-current>
+        <td colSpan={3} className="wide">
+          <form onSubmit={onSubmit} className="flex flex-wrap items-center gap-3">
+            <input autoFocus required maxLength={50} autoComplete="off"
+              aria-label={t('bud.nameAria', { category: budget.category })}
+              className={`${inputClass} min-w-40 flex-1`} value={name} onChange={(e) => setName(e.target.value)} />
+            <YenInput aria-label={t('bud.limitAria', { category: budget.category })}
               className={`${inputClass} input--figure w-36 text-right`}
               value={amount} onValueChange={setAmount} />
-            <button type="submit" className={quietButtonClass}>{t('common.save')}</button>
-            <button type="button" className={ghostButtonClass}
-              onClick={() => { setEditing(false); setAmount(String(budget.amount)) }}>
-              {t('common.cancel')}
-            </button>
-            {error && <span role="alert" className="w-full text-right text-sm text-accent">{error}</span>}
+            <button type="submit" disabled={busy} aria-busy={busy} className={quietButtonClass}>{t('common.save')}</button>
+            <button type="button" className={ghostButtonClass} onClick={cancel}>{t('common.cancel')}</button>
+            <ErrorText message={error} />
           </form>
         </td>
-      ) : (
-        <>
-          <td className="num text-ink" data-label={t('bud.limitShort')}>{formatYen(budget.amount, locale)}</td>
-          <td className="whitespace-nowrap text-right">
-            <button type="button" className={ghostButtonClass} onClick={() => setEditing(true)}>{t('common.edit')}</button>
-            <button type="button" className={`${ghostButtonClass} ml-3`} onClick={() => onDelete(budget.category)}>{t('bud.remove')}</button>
-          </td>
-        </>
-      )}
+      </tr>
+    )
+  }
+
+  return (
+    <tr>
+      <td className="font-medium text-ink">{budget.category}</td>
+      <td className="num text-ink" data-label={t('bud.limitShort')}>{formatYen(budget.amount, locale)}</td>
+      <td className="whitespace-nowrap text-right">
+        <button type="button" className={ghostButtonClass} onClick={() => setEditing(true)}>{t('common.edit')}</button>
+        <button type="button" className={`${ghostButtonClass} ml-3`} onClick={() => onDelete(budget.category)}>{t('bud.remove')}</button>
+      </td>
     </tr>
   )
+}
+
+// A row-level error, translated like the banners (e.g. the 409 on a taken name).
+function ErrorText({ message }: { message: string | null }) {
+  const { tError } = useT()
+  if (!message) return null
+  return <span role="alert" className="w-full text-sm text-[var(--color-over-text)]">{tError(message)}</span>
 }
