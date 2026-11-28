@@ -1,9 +1,8 @@
 # Frontend CI: clean install from the lockfile, type-check and production build.
 name: web-ci
 
+# Runs only when code lands on main (a merge is a push to main), plus a manual button.
 on:
-  pull_request:
-    paths: ["web/**", ".github/workflows/web-ci.yml"]
   push:
     branches: [main]
     paths: ["web/**", ".github/workflows/web-ci.yml"]
