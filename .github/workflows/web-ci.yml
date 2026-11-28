@@ -1,0 +1,44 @@
+# Frontend CI: clean install from the lockfile, type-check and production build.
+name: web-ci
+
+on:
+  pull_request:
+    paths: ["web/**", ".github/workflows/web-ci.yml"]
+  push:
+    branches: [main]
+    paths: ["web/**", ".github/workflows/web-ci.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: web
+
+jobs:
+  build:
+    name: type-check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # npm ci installs exactly what package-lock.json says and fails if the
+      # lockfile and package.json disagree.
+      - name: install
+        run: npm ci
+
+      # "build" runs tsc --noEmit first, so a type error fails the job.
+      - name: type-check and build
+        run: npm run build

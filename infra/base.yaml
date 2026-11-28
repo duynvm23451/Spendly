@@ -1,0 +1,411 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Spendly base stack: the parts that change rarely and hold data.
+  VPC across 2 AZs (no NAT Gateway), security groups, RDS MySQL 8.4 LTS,
+  Secrets Manager (DB password, JWT secret), ECR, and the cost budget.
+  The app stack (ALB, ECS, CloudFront) imports these values in Phase 3.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: spendly
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Prefix for resource names and export names.
+
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: Smallest Graviton class for RDS MySQL.
+
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: GiB of gp3. 20 is the minimum for MySQL on gp3.
+
+  DBName:
+    Type: String
+    Default: spendly
+
+  DBUsername:
+    Type: String
+    Default: spendly
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,15}$"
+
+  BudgetLimitUsd:
+    Type: Number
+    Default: 13
+    Description: >-
+      Monthly cost budget in USD (13 USD is about 2,000 JPY at 159 JPY/USD).
+      AWS Budgets uses the account's billing currency, which is USD for most accounts.
+
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Where budget alerts are sent. Passed at deploy time, never committed.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Network: one VPC, two AZs, public + private subnets, no NAT Gateway.
+  # Public subnets: ALB-facing ECS tasks (with public IPs to reach ECR,
+  # Secrets Manager and CloudWatch). Private subnets: RDS and, in Phase 3,
+  # the internal ALB. Private subnets have no route to the internet at all.
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true # needed for RDS endpoint names and VPC origins
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-vpc" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-igw" }]
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # Subnets: x.x.0.0/24 and x.x.1.0/24 public, x.x.10.0/24 and x.x.11.0/24 private.
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false # ECS assigns public IPs per task (AssignPublicIp)
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-a" }]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-b" }]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [10, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-private-a" }]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-private-b" }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public" }]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # Private route table: only the implicit local route. No NAT, no IGW.
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-private" }]
+
+  PrivateSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Security groups: a chain, each layer accepts only the layer in front of it.
+  #   CloudFront --> ALB (80) --> ECS tasks (8080) --> RDS (3306)
+  # Rules that reference another group are separate resources, which avoids
+  # a circular dependency between the ALB and ECS groups.
+  # The ALB's inbound rule (from the CloudFront VPC origin) is added in Phase 3,
+  # because that origin and its security group do not exist yet.
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - inbound from CloudFront only (rule added by the app stack)
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: No other egress (the rule to ECS is added below)
+          IpProtocol: "-1"
+          CidrIp: 127.0.0.1/32
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-alb" }]
+
+  EcsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS tasks - inbound from the ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: HTTPS to ECR, Secrets Manager and CloudWatch Logs (no NAT, so via public IP)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-ecs" }]
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - inbound MySQL from ECS tasks only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: No egress (a database never starts connections)
+          IpProtocol: "-1"
+          CidrIp: 127.0.0.1/32
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-rds" }]
+
+  AlbToEcsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      Description: ALB to tasks on the app port
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref EcsSecurityGroup
+
+  EcsFromAlbIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref EcsSecurityGroup
+      Description: App port from the ALB only
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  EcsToRdsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref EcsSecurityGroup
+      Description: MySQL to RDS
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref RdsSecurityGroup
+
+  RdsFromEcsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroup
+      Description: MySQL from ECS tasks only
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      SourceSecurityGroupId: !Ref EcsSecurityGroup
+
+  # ---------------------------------------------------------------------------
+  # Secrets: AWS generates both values; neither appears in this template or Git.
+  # The DB secret holds {"username","password"}; the attachment below adds
+  # host, port and dbname once RDS exists, so ECS can inject DB_HOST from it too.
+  # ---------------------------------------------------------------------------
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/db"
+      Description: RDS master credentials for Spendly
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username": "${DBUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        # RDS forbids / @ " and space; ' and \ and ` are excluded to keep shells and DSNs simple.
+        ExcludeCharacters: "/@\"' \\`"
+
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/jwt"
+      Description: HS256 signing key for Spendly access tokens
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------------------
+  # Database: RDS MySQL 8.4 LTS, Single-AZ, private subnets only, encrypted.
+  # Not 8.0: RDS MySQL 8.0 left standard support on 2026-07-31 and is billed
+  # Extended Support per vCPU-hour (about +0.20 USD/h on db.t4g.micro).
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Spendly RDS
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+
+  # Same settings the app's DSN assumes: utf8mb4 and UTC at the server too.
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: mysql8.4
+      Description: Spendly MySQL 8.4 parameters
+      Parameters:
+        character_set_server: utf8mb4
+        collation_server: utf8mb4_0900_ai_ci
+        time_zone: UTC
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    # The data is demo data re-created by the seed task, so deleting the stack
+    # deletes the database without a final snapshot (snapshots cost money).
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-db"
+      Engine: mysql
+      EngineVersion: "8.4"
+      # Never auto-enroll into paid Extended Support when this major version ages out.
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref DBAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true # default aws/rds key, no extra cost
+      DBName: !Ref DBName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups: [!Ref RdsSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1 # automated backups free up to the DB's size
+      DeleteAutomatedBackups: true
+      DeletionProtection: false # this stack is created and deleted per session
+      AutoMinorVersionUpgrade: true
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+      CopyTagsToSnapshot: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-db" }]
+
+  # Writes host, port, engine and dbname into the DB secret.
+  DbSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DbSecret
+      TargetId: !Ref Database
+      TargetType: AWS::RDS::DBInstance
+
+  # ---------------------------------------------------------------------------
+  # Container registry
+  # ---------------------------------------------------------------------------
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ProjectName
+      ImageTagMutability: IMMUTABLE # tag = git SHA; a tag can never point at different code
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EmptyOnDelete: true # stack deletion removes the images too
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep the last 5 images",
+                "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 5 },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+  # ---------------------------------------------------------------------------
+  # Cost guardrail: lives in the base stack so it exists from the first deploy.
+  # Measures gross usage (credits and refunds excluded) so it still fires on an
+  # account whose credits cover the bill.
+  # ---------------------------------------------------------------------------
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${ProjectName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub "${ProjectName}-vpc-id" }
+  PublicSubnetIds:
+    Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+    Export: { Name: !Sub "${ProjectName}-public-subnet-ids" }
+  PrivateSubnetIds:
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+    Export: { Name: !Sub "${ProjectName}-private-subnet-ids" }
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-alb-sg-id" }
+  EcsSecurityGroupId:
+    Value: !Ref EcsSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-ecs-sg-id" }
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: { Name: !Sub "${ProjectName}-db-endpoint" }
+  DbSecretArn:
+    Value: !Ref DbSecret
+    Export: { Name: !Sub "${ProjectName}-db-secret-arn" }
+  JwtSecretArn:
+    Value: !Ref JwtSecret
+    Export: { Name: !Sub "${ProjectName}-jwt-secret-arn" }
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+    Export: { Name: !Sub "${ProjectName}-ecr-uri" }
+  RepositoryArn:
+    Value: !GetAtt Repository.Arn
+    Export: { Name: !Sub "${ProjectName}-ecr-arn" }

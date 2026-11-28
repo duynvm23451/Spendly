@@ -1,0 +1,115 @@
+# Backend CI: format, vet, unit tests, integration tests on a real MySQL 8.4,
+# and a build of the production image (ARM64, what ECS Fargate runs).
+# No AWS access is needed, so there are no credentials here at all.
+name: backend-ci
+
+on:
+  pull_request:
+    paths: ["backend/**", ".github/workflows/backend-ci.yml"]
+  push:
+    branches: [main]
+    paths: ["backend/**", ".github/workflows/backend-ci.yml"]
+  workflow_dispatch:
+
+# Read-only token: CI never writes to the repo.
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the run still in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: backend
+
+jobs:
+  test:
+    name: format, vet, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::these files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet (including integration-tagged files)
+        run: |
+          go vet ./...
+          go vet -tags integration ./...
+
+      - name: unit tests (race detector on)
+        run: go test -race -count=1 ./...
+
+  integration:
+    name: integration tests (MySQL 8.4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Same major version as RDS (ADR-003). Credentials are throwaway CI values.
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root-ci
+          MYSQL_DATABASE: spendly
+          MYSQL_USER: spendly
+          MYSQL_PASSWORD: spendly-ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uspendly -pspendly-ci"
+          --health-interval 5s --health-timeout 3s --health-retries 30
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+      DB_USER: spendly
+      DB_PASSWORD: spendly-ci
+      DB_NAME: spendly
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      # The real migrate command builds the schema, so CI also proves the
+      # migrations apply cleanly on an empty database.
+      - name: run migrations
+        run: go run ./cmd/migrate
+
+      - name: integration tests
+        run: go test -count=1 -tags integration -v ./internal/store/
+
+  image:
+    name: build production image (linux/arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # The Go build cross-compiles natively; QEMU is only needed for the
+      # final Alpine stage's RUN (adduser) on arm64.
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: backend
+          platforms: linux/arm64
+          push: false # CI only checks the image builds; CD (Phase 4) pushes to ECR
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
