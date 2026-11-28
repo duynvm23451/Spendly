@@ -1,14 +1,17 @@
 import { useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
+import { YenInput } from '../components/YenInput'
 import {
-  buttonClass, Card, EmptyState, ErrorBanner, Field, ghostButtonClass, inputClass, PageHeader, Spinner,
+  buttonClass, Card, EmptyState, ErrorBanner, Field, ghostButtonClass, inputClass, PageHeader, quietButtonClass, Spinner,
 } from '../components/ui'
 import { formatYen } from '../format'
 import type { Budget } from '../types'
+import { useT } from '../i18n'
 import { useLoad } from '../useLoad'
 
 export function Budgets() {
   const { data: budgets, error, loading, reload } = useLoad(() => api.listBudgets(), [])
+  const { t, tx, locale } = useT()
   const [actionError, setActionError] = useState<string | null>(null)
 
   // PUT /api/budgets/:category is an upsert, so "add" and "edit" are the same call.
@@ -19,7 +22,7 @@ export function Budgets() {
   }
 
   async function remove(category: string) {
-    if (!confirm(`Remove the ${category} budget?`)) return
+    if (!confirm(t('bud.confirmRemove', { category }))) return
     try {
       await api.deleteBudget(category)
       reload()
@@ -33,27 +36,40 @@ export function Budgets() {
   return (
     <>
       <PageHeader
-        title="Budgets"
-        subtitle="Monthly limit per category. You get a warning at 80% and an alert at 100%."
+        title={t('bud.title')}
+        subtitle={t('bud.subtitle')}
         action={budgets && budgets.length > 0 && (
-          <p className="text-sm text-slate-500">Total <span className="font-bold text-slate-900">{formatYen(total)}</span> / month</p>
+          <p className="text-sm text-muted">
+            {tx('bud.total', { amount: <span className="num text-lg font-medium text-ink">{formatYen(total, locale)}</span> })}
+          </p>
         )}
       />
-      <div className="grid gap-6 lg:grid-cols-[22rem_1fr]">
+      <div className="grid gap-8 lg:grid-cols-[20rem_minmax(0,1fr)]">
         <div className="lg:self-start">
           <NewBudgetForm onSave={save} />
         </div>
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <ErrorBanner message={error ?? actionError} />
           {loading && !budgets ? (
-            <Spinner />
+            <Spinner rows={5} columns={3} />
           ) : !budgets || budgets.length === 0 ? (
-            <EmptyState title="No budgets yet">Add one to start tracking.</EmptyState>
+            <EmptyState title={t('bud.emptyTitle')}>{t('bud.emptyBody')}</EmptyState>
           ) : (
-            <Card className="divide-y divide-slate-100 p-0!">
-              {budgets.map((b) => (
-                <BudgetRow key={b.category} budget={b} onSave={save} onDelete={remove} />
-              ))}
+            <Card>
+              <table className="ledger ledger--stack">
+                <thead>
+                  <tr>
+                    <th scope="col">{t('bud.colCategory')}</th>
+                    <th scope="col" className="num">{t('bud.colLimit')}</th>
+                    <th scope="col"><span className="visually-hidden">{t('common.actions')}</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {budgets.map((b) => (
+                    <BudgetRow key={b.category} budget={b} onSave={save} onDelete={remove} />
+                  ))}
+                </tbody>
+              </table>
             </Card>
           )}
         </div>
@@ -66,11 +82,12 @@ function NewBudgetForm({ onSave }: { onSave: (category: string, amount: number) 
   const [category, setCategory] = useState('')
   const [amount, setAmount] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const { t } = useT()
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     const yen = Number(amount)
-    if (!Number.isInteger(yen) || yen <= 0) return setError('Amount must be a whole number of yen.')
+    if (!Number.isInteger(yen) || yen <= 0) return setError(t('common.amountError'))
     try {
       await onSave(category.trim(), yen)
       setCategory('')
@@ -82,21 +99,19 @@ function NewBudgetForm({ onSave }: { onSave: (category: string, amount: number) 
   }
 
   return (
-    <Card>
-      <form onSubmit={onSubmit} className="space-y-4">
-        <h2 className="font-bold text-slate-900">Set a budget</h2>
-        <ErrorBanner message={error} />
-        <Field label="Category">
-          <input required maxLength={50} placeholder="Food" className={inputClass}
-            value={category} onChange={(e) => setCategory(e.target.value)} />
-        </Field>
-        <Field label="Monthly limit (¥)">
-          <input type="number" inputMode="numeric" min={1} step={1} required placeholder="40000" className={inputClass}
-            value={amount} onChange={(e) => setAmount(e.target.value)} />
-        </Field>
-        <button type="submit" className={`${buttonClass} w-full`}>Save budget</button>
-      </form>
-    </Card>
+    <form onSubmit={onSubmit} className="well space-y-4 p-5">
+      <h2>{t('bud.formTitle')}</h2>
+      <ErrorBanner message={error} />
+      <Field label={t('bud.category')}>
+        <input required maxLength={50} placeholder="Food" name="category" autoComplete="off" className={inputClass}
+          value={category} onChange={(e) => setCategory(e.target.value)} />
+      </Field>
+      <Field label={t('bud.limit')}>
+        <YenInput required placeholder="40,000" name="amount"
+          className={`${inputClass} input--figure`} value={amount} onValueChange={setAmount} />
+      </Field>
+      <button type="submit" className={`${buttonClass} w-full`}>{t('bud.save')}</button>
+    </form>
   )
 }
 
@@ -110,11 +125,12 @@ function BudgetRow({ budget, onSave, onDelete }: RowProps) {
   const [editing, setEditing] = useState(false)
   const [amount, setAmount] = useState(String(budget.amount))
   const [error, setError] = useState<string | null>(null)
+  const { t, locale } = useT()
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     const yen = Number(amount)
-    if (!Number.isInteger(yen) || yen <= 0) return setError('Whole yen only')
+    if (!Number.isInteger(yen) || yen <= 0) return setError(t('bud.wholeYen'))
     try {
       await onSave(budget.category, yen)
       setEditing(false)
@@ -125,30 +141,31 @@ function BudgetRow({ budget, onSave, onDelete }: RowProps) {
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-3 px-5 py-4">
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-linear-to-br from-indigo-100 to-pink-100 font-bold text-indigo-600">
-        {budget.category.charAt(0).toUpperCase()}
-      </div>
-      <p className="min-w-0 flex-1 truncate font-semibold text-slate-900">{budget.category}</p>
+    <tr data-current={editing}>
+      <td className="font-medium text-ink">{budget.category}</td>
       {editing ? (
-        <form onSubmit={onSubmit} className="flex items-center gap-2">
-          <input type="number" min={1} step={1} autoFocus className={`${inputClass} w-32 py-1.5!`}
-            value={amount} onChange={(e) => setAmount(e.target.value)} />
-          <button type="submit" className={`${buttonClass} py-1.5!`}>Save</button>
-          <button type="button" className={ghostButtonClass} onClick={() => { setEditing(false); setAmount(String(budget.amount)) }}>
-            Cancel
-          </button>
-          {error && <span className="text-xs text-rose-600">{error}</span>}
-        </form>
+        <td colSpan={2} className="wide">
+          <form onSubmit={onSubmit} className="flex flex-wrap items-center justify-end gap-3">
+            <YenInput autoFocus aria-label={t('bud.limitAria', { category: budget.category })}
+              className={`${inputClass} input--figure w-36 text-right`}
+              value={amount} onValueChange={setAmount} />
+            <button type="submit" className={quietButtonClass}>{t('common.save')}</button>
+            <button type="button" className={ghostButtonClass}
+              onClick={() => { setEditing(false); setAmount(String(budget.amount)) }}>
+              {t('common.cancel')}
+            </button>
+            {error && <span role="alert" className="w-full text-right text-sm text-accent">{error}</span>}
+          </form>
+        </td>
       ) : (
         <>
-          <p className="font-bold tabular-nums text-slate-900">{formatYen(budget.amount)}</p>
-          <div className="flex">
-            <button className={ghostButtonClass} onClick={() => setEditing(true)}>Edit</button>
-            <button className={`${ghostButtonClass} hover:text-rose-600`} onClick={() => onDelete(budget.category)}>Remove</button>
-          </div>
+          <td className="num text-ink" data-label={t('bud.limitShort')}>{formatYen(budget.amount, locale)}</td>
+          <td className="whitespace-nowrap text-right">
+            <button type="button" className={ghostButtonClass} onClick={() => setEditing(true)}>{t('common.edit')}</button>
+            <button type="button" className={`${ghostButtonClass} ml-3`} onClick={() => onDelete(budget.category)}>{t('bud.remove')}</button>
+          </td>
         </>
       )}
-    </div>
+    </tr>
   )
 }

@@ -13,3 +13,4 @@ infra/*.local.json
 # Frontend
 web/node_modules/
 web/dist/
+

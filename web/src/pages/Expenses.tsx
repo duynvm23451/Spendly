@@ -1,15 +1,18 @@
 import { useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
 import { useMonth } from '../components/Layout'
+import { YenInput } from '../components/YenInput'
 import {
-  buttonClass, Card, EmptyState, ErrorBanner, Field, ghostButtonClass, inputClass, PageHeader, Spinner,
+  buttonClass, Card, EmptyState, ErrorBanner, Field, ghostButtonClass, inputClass, PageHeader, quietButtonClass, Spinner,
 } from '../components/ui'
 import { currentMonth, formatDay, formatMonth, formatYen, today } from '../format'
 import type { Expense, ExpenseInput, ExpenseType } from '../types'
+import { useT } from '../i18n'
 import { useLoad } from '../useLoad'
 
 export function Expenses() {
   const { month } = useMonth()
+  const { t, locale } = useT()
   const { data, error, loading, reload } = useLoad(
     () => Promise.all([api.listExpenses(month), api.listBudgets()]),
     [month],
@@ -26,7 +29,7 @@ export function Expenses() {
   const categories = [...new Set([...budgets.map((b) => b.category), ...expenses.map((e) => e.category)])].sort()
 
   async function onDelete(e: Expense) {
-    if (!confirm(`Delete "${e.memo || e.category}" (${formatYen(e.amount)})?`)) return
+    if (!confirm(t('exp.confirmDelete', { name: e.memo || e.category, amount: formatYen(e.amount, locale) }))) return
     try {
       await api.deleteExpense(e.id)
       if (editing?.id === e.id) setEditing(null)
@@ -38,8 +41,8 @@ export function Expenses() {
 
   return (
     <>
-      <PageHeader title="Expenses" subtitle={formatMonth(month)} />
-      <div className="grid gap-6 lg:grid-cols-[22rem_1fr]">
+      <PageHeader title={t('exp.title')} subtitle={formatMonth(month, locale)} />
+      <div className="grid gap-8 lg:grid-cols-[20rem_minmax(0,1fr)]">
         <div className="lg:sticky lg:top-24 lg:self-start">
           <ExpenseForm
             // A new key remounts the form, which resets all of its fields.
@@ -56,51 +59,62 @@ export function Expenses() {
           />
         </div>
 
-        <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-3">
-            <Total label="Income" amount={income} className="text-emerald-600" />
-            <Total label="Spent" amount={spent} className="text-rose-600" />
-            <Total label="Net" amount={income - spent} className={income - spent >= 0 ? 'text-indigo-600' : 'text-rose-600'} />
-          </div>
+        <div className="min-w-0 space-y-6">
+          <Card>
+            <dl className="stats">
+              <div>
+                <dt>{t('exp.income')}</dt>
+                <dd>{formatYen(income, locale)}</dd>
+              </div>
+              <div>
+                <dt>{t('exp.spent')}</dt>
+                <dd>{formatYen(spent, locale)}</dd>
+              </div>
+              <div>
+                <dt>{t('exp.net')}</dt>
+                <dd data-state={income - spent < 0 ? 'over' : undefined}>{formatYen(income - spent, locale)}</dd>
+              </div>
+            </dl>
+          </Card>
           <ErrorBanner message={error ?? actionError} />
 
           {loading && !data ? (
-            <Spinner />
+            <Spinner rows={6} columns={4} />
           ) : expenses.length === 0 ? (
-            <EmptyState title="No entries this month">Use the form to add your first one.</EmptyState>
+            <EmptyState title={t('exp.emptyTitle')}>{t('exp.emptyBody')}</EmptyState>
           ) : (
-            <Card className={`divide-y divide-slate-100 p-0! ${loading ? 'opacity-60' : ''}`}>
-              {expenses.map((e) => (
-                <div
-                  key={e.id}
-                  className={`group flex items-center gap-4 px-5 py-3.5 transition hover:bg-indigo-50/40 ${
-                    editing?.id === e.id ? 'bg-indigo-50/70' : ''
-                  }`}
-                >
-                  <div
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-lg font-bold ${
-                      e.type === 'INCOME' ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-500'
-                    }`}
-                  >
-                    {e.type === 'INCOME' ? '+' : '−'}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium text-slate-900">{e.memo || e.category}</p>
-                    <p className="text-xs text-slate-500">
-                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-medium text-slate-600">{e.category}</span>
-                      <span className="ml-2">{formatDay(e.date)}</span>
-                    </p>
-                  </div>
-                  <p className={`font-semibold tabular-nums ${e.type === 'INCOME' ? 'text-emerald-600' : 'text-slate-900'}`}>
-                    {e.type === 'INCOME' ? '+' : '−'}
-                    {formatYen(e.amount)}
-                  </p>
-                  <div className="flex opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
-                    <button className={ghostButtonClass} onClick={() => setEditing(e)}>Edit</button>
-                    <button className={`${ghostButtonClass} hover:text-rose-600`} onClick={() => onDelete(e)}>Delete</button>
-                  </div>
-                </div>
-              ))}
+            <Card className={loading ? 'opacity-60' : ''}>
+              <table className="ledger ledger--stack">
+                <thead>
+                  <tr>
+                    <th scope="col">{t('exp.colDate')}</th>
+                    <th scope="col">{t('exp.colEntry')}</th>
+                    <th scope="col" className="num">{t('exp.colAmount')}</th>
+                    <th scope="col"><span className="visually-hidden">{t('common.actions')}</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {expenses.map((e) => (
+                    <tr key={e.id} data-current={editing?.id === e.id}>
+                      <td className="whitespace-nowrap text-sm text-muted">{formatDay(e.date, locale)}</td>
+                      <td className="wide">
+                        <span className="block font-medium text-ink">{e.memo || e.category}</span>
+                        <span className="block text-sm text-muted">
+                          {t('exp.rowMeta', { type: e.type === 'INCOME' ? t('exp.typeIncome') : t('exp.typeExpense'), category: e.category })}
+                        </span>
+                      </td>
+                      <td className="num whitespace-nowrap text-ink" data-label={t('exp.colAmount')}>
+                        {e.type === 'INCOME' ? '+' : '−'}
+                        {formatYen(e.amount, locale)}
+                      </td>
+                      <td className="whitespace-nowrap text-right">
+                        <button type="button" className={ghostButtonClass} onClick={() => setEditing(e)}>{t('common.edit')}</button>
+                        <button type="button" className={`${ghostButtonClass} ml-3`} onClick={() => onDelete(e)}>{t('common.delete')}</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </Card>
           )}
         </div>
@@ -111,15 +125,6 @@ export function Expenses() {
 
 function sum(list: Expense[]) {
   return list.reduce((total, e) => total + e.amount, 0)
-}
-
-function Total({ label, amount, className }: { label: string; amount: number; className: string }) {
-  return (
-    <Card className="px-4! py-3!">
-      <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">{label}</p>
-      <p className={`mt-1 text-lg font-bold tabular-nums ${className}`}>{formatYen(amount)}</p>
-    </Card>
-  )
 }
 
 interface FormProps {
@@ -139,12 +144,13 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
   const [memo, setMemo] = useState(editing?.memo ?? '')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const { t } = useT()
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     const yen = Number(amount)
     if (!Number.isInteger(yen) || yen <= 0) {
-      setError('Amount must be a whole number of yen.')
+      setError(t('common.amountError'))
       return
     }
     const input: ExpenseInput = { date, type, category: category.trim(), amount: yen, memo: memo.trim() }
@@ -160,56 +166,46 @@ function ExpenseForm({ month, editing, categories, onDone, onCancel }: FormProps
   }
 
   return (
-    <Card>
-      <form onSubmit={onSubmit} className="space-y-4">
-        <h2 className="font-bold text-slate-900">{editing ? 'Edit entry' : 'New entry'}</h2>
-        <ErrorBanner message={error} />
+    <form onSubmit={onSubmit} className="well space-y-4 p-5">
+      <h2>{editing ? t('exp.editEntry') : t('exp.newEntry')}</h2>
+      <ErrorBanner message={error} />
 
-        <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
-          {(['EXPENSE', 'INCOME'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setType(t)}
-              className={`rounded-lg py-2 text-sm font-semibold transition ${
-                type === t
-                  ? t === 'EXPENSE' ? 'bg-white text-rose-600 shadow-sm' : 'bg-white text-emerald-600 shadow-sm'
-                  : 'text-slate-500 hover:text-slate-700'
-              }`}
-            >
-              {t === 'EXPENSE' ? 'Expense' : 'Income'}
-            </button>
-          ))}
-        </div>
-
-        <Field label="Amount (¥)">
-          <input type="number" inputMode="numeric" min={1} step={1} required placeholder="1200"
-            className={`${inputClass} text-lg font-semibold`} value={amount} onChange={(e) => setAmount(e.target.value)} />
-        </Field>
-        <Field label="Category">
-          <input list="categories" required maxLength={50} placeholder="Food" className={inputClass}
-            value={category} onChange={(e) => setCategory(e.target.value)} />
-          <datalist id="categories">
-            {categories.map((c) => <option key={c} value={c} />)}
-          </datalist>
-        </Field>
-        <Field label="Date">
-          <input type="date" required className={inputClass} value={date} onChange={(e) => setDate(e.target.value)} />
-        </Field>
-        <Field label="Memo">
-          <input maxLength={255} placeholder="Optional" className={inputClass}
-            value={memo} onChange={(e) => setMemo(e.target.value)} />
-        </Field>
-
-        <div className="flex gap-2">
-          <button type="submit" disabled={busy} className={`${buttonClass} flex-1`}>
-            {busy ? 'Saving…' : editing ? 'Save changes' : 'Add entry'}
+      <div className="segmented" role="group" aria-label={t('exp.entryType')}>
+        {(['EXPENSE', 'INCOME'] as const).map((kind) => (
+          <button key={kind} type="button" aria-pressed={type === kind} onClick={() => setType(kind)}>
+            {kind === 'EXPENSE' ? t('exp.typeExpense') : t('exp.typeIncome')}
           </button>
-          {editing && (
-            <button type="button" onClick={onCancel} className={`${ghostButtonClass} px-4`}>Cancel</button>
-          )}
-        </div>
-      </form>
-    </Card>
+        ))}
+      </div>
+
+      <Field label={t('exp.amount')}>
+        <YenInput required placeholder="1,200" name="amount"
+          className={`${inputClass} input--figure`} value={amount} onValueChange={setAmount} />
+      </Field>
+      <Field label={t('exp.category')}>
+        <input list="categories" required maxLength={50} placeholder="Food" name="category" autoComplete="off"
+          className={inputClass} value={category} onChange={(e) => setCategory(e.target.value)} />
+        <datalist id="categories">
+          {categories.map((c) => <option key={c} value={c} />)}
+        </datalist>
+      </Field>
+      <Field label={t('exp.date')}>
+        <input type="date" required name="date" className={`${inputClass} input--figure`} value={date}
+          onChange={(e) => setDate(e.target.value)} />
+      </Field>
+      <Field label={t('exp.memo')}>
+        <input maxLength={255} placeholder={t('exp.memoPlaceholder')} name="memo" className={inputClass}
+          value={memo} onChange={(e) => setMemo(e.target.value)} />
+      </Field>
+
+      <div className="flex gap-3">
+        <button type="submit" disabled={busy} aria-busy={busy} className={`${buttonClass} flex-1`}>
+          {busy ? t('exp.saving') : editing ? t('exp.saveChanges') : t('exp.add')}
+        </button>
+        {editing && (
+          <button type="button" onClick={onCancel} className={quietButtonClass}>{t('common.cancel')}</button>
+        )}
+      </div>
+    </form>
   )
 }

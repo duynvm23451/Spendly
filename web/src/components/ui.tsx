@@ -1,66 +1,95 @@
-// Small shared building blocks. Plain Tailwind classes, no UI library.
+// Small shared building blocks. The Almanac styles live in index.css as
+// component classes; these helpers keep the markup consistent.
 import type { ReactNode } from 'react'
+import { languages, useT, type Lang } from '../i18n'
 
-export const inputClass =
-  'w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm shadow-sm outline-none ' +
-  'transition placeholder:text-slate-400 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-100'
+export const inputClass = 'input'
+export const buttonClass = 'btn btn--primary'
+export const quietButtonClass = 'btn'
+export const ghostButtonClass = 'btn-text'
 
-export const buttonClass =
-  'inline-flex items-center justify-center gap-2 rounded-xl bg-linear-to-r from-indigo-500 to-violet-500 ' +
-  'px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-200 transition ' +
-  'hover:from-indigo-600 hover:to-violet-600 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60'
-
-export const ghostButtonClass =
-  'inline-flex items-center justify-center rounded-lg px-2.5 py-1.5 text-sm font-medium text-slate-500 ' +
-  'transition hover:bg-slate-100 hover:text-slate-800'
-
+// The printed sheet. Used once per region, never nested.
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) {
-  return (
-    <div className={`rounded-2xl border border-white/60 bg-white/80 p-5 shadow-sm shadow-slate-200/60 backdrop-blur ${className}`}>
-      {children}
-    </div>
-  )
+  return <div className={`sheet ${className}`}>{children}</div>
 }
 
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="block">
-      <span className="mb-1.5 block text-xs font-semibold tracking-wide text-slate-500 uppercase">{label}</span>
+      <span className="label">{label}</span>
       {children}
     </label>
   )
 }
 
+// Errors are stored as the raw message and translated when shown, so a
+// language switch also changes an error already on screen.
 export function ErrorBanner({ message }: { message: string | null }) {
+  const { tError } = useT()
   if (!message) return null
   return (
-    <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{message}</div>
+    <p role="alert" className="notice">
+      {tError(message)}
+    </p>
   )
 }
 
-export function Spinner() {
+// Each language is named in its own language, so anyone can find theirs.
+export function LanguageSwitcher() {
+  const { lang, setLang, t } = useT()
   return (
-    <div className="flex justify-center py-16">
-      <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-100 border-t-indigo-500" />
+    <select
+      className="input w-auto"
+      aria-label={t('lang.label')}
+      value={lang}
+      onChange={(e) => setLang(e.target.value as Lang)}
+    >
+      {languages.map((l) => (
+        <option key={l.code} value={l.code} lang={l.code}>
+          {l.messages['lang.name']}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+// Loading state: still rows in the shape of the table that is coming.
+export function Spinner({ rows = 4, columns = 3 }: { rows?: number; columns?: number }) {
+  const { t } = useT()
+  return (
+    <div className="sheet" aria-busy="true" aria-label={t('common.loading')}>
+      <table className="ledger">
+        <tbody>
+          {Array.from({ length: rows }, (_, r) => (
+            <tr key={r}>
+              {Array.from({ length: columns }, (_, c) => (
+                <td key={c}>
+                  <span className="skeleton" style={{ width: c === 0 ? '60%' : '40%' }} />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   )
 }
 
 export function EmptyState({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div className="rounded-2xl border-2 border-dashed border-slate-200 px-6 py-14 text-center">
-      <p className="font-semibold text-slate-700">{title}</p>
-      {children && <div className="mt-1 text-sm text-slate-500">{children}</div>}
+    <div className="sheet px-6 py-10">
+      <h2>{title}</h2>
+      {children && <p className="mt-2 text-sm text-muted">{children}</p>}
     </div>
   )
 }
 
 export function PageHeader({ title, subtitle, action }: { title: string; subtitle?: string; action?: ReactNode }) {
   return (
-    <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+    <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">{title}</h1>
-        {subtitle && <p className="mt-1 text-sm text-slate-500">{subtitle}</p>}
+        <h1>{title}</h1>
+        {subtitle && <p className="mt-1 text-sm text-muted">{subtitle}</p>}
       </div>
       {action}
     </div>

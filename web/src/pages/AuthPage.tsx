@@ -2,16 +2,18 @@ import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
 import { errorMessage } from '../api'
 import { useAuth } from '../auth'
-import { Logo } from '../components/Layout'
-import { buttonClass, ErrorBanner, Field, inputClass } from '../components/ui'
+import { buttonClass, ErrorBanner, Field, inputClass, LanguageSwitcher } from '../components/ui'
+import { useT } from '../i18n'
 
 // One component for both pages; only the copy and the submit action differ.
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const { login, register } = useAuth()
+  const { t } = useT()
   const [email, setEmail] = useState(mode === 'login' ? 'demo@spendly.local' : '')
   const [password, setPassword] = useState(mode === 'login' ? 'demo-password-123' : '')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [showPhoto, setShowPhoto] = useState(true)
   const isLogin = mode === 'login'
 
   async function onSubmit(e: FormEvent) {
@@ -28,46 +30,60 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   }
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-slate-950 px-4">
-      {/* decorative blurred blobs */}
-      <div className="pointer-events-none absolute -top-40 -left-32 h-96 w-96 rounded-full bg-indigo-600/40 blur-3xl" />
-      <div className="pointer-events-none absolute -right-32 -bottom-40 h-96 w-96 rounded-full bg-pink-600/30 blur-3xl" />
+    <div className="stage flex flex-col">
+      <header>
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-6 sm:px-10">
+          <LanguageSwitcher />
+          <span className="wordmark text-3xl">spendly</span>
+        </div>
+      </header>
 
-      <div className="relative w-full max-w-sm">
-        <div className="mb-8 flex flex-col items-center text-center">
-          <div className="rounded-2xl bg-white/95 px-4 py-2 shadow-lg">
-            <Logo />
-          </div>
-          <p className="mt-4 text-sm text-slate-400">Track spending. Stay under budget. 家計を、シンプルに。</p>
+      {/* Like the reference: the title and its line sit low on the left;
+          the middle is left for a photograph (web/public/hero.jpg). */}
+      {/* Left: the cup, then the title below it, one block. Right: the form.
+          Centred vertically, with more room below than above so the page sits high. */}
+      <main className="mx-auto grid w-full max-w-6xl flex-1 items-center gap-12 px-6 pt-2 pb-40 sm:px-10 lg:grid-cols-[minmax(0,1fr)_24rem]">
+        <div className="poster min-w-0">
+          {showPhoto && (
+            <img
+              src="/hero.jpg"
+              alt=""
+              className="poster-photo"
+              width={1200}
+              height={1200}
+              fetchPriority="high"
+              onError={() => setShowPhoto(false)}
+            />
+          )}
+          <p className="poster-title relative">{t('auth.tagline1')}</p>
+          <p className="tagline relative mt-3">{t('auth.tagline2')}</p>
         </div>
 
-        <form onSubmit={onSubmit} className="space-y-4 rounded-3xl bg-white p-7 shadow-2xl shadow-black/40">
-          <h1 className="text-xl font-bold text-slate-900">{isLogin ? 'Welcome back' : 'Create your account'}</h1>
+        <form onSubmit={onSubmit} className="sheet space-y-4 p-6">
+          <h1>{isLogin ? t('auth.welcomeBack') : t('auth.createAccount')}</h1>
           <ErrorBanner message={error} />
-          <Field label="Email">
-            <input type="email" required autoComplete="email" className={inputClass}
+          <Field label={t('auth.email')}>
+            <input type="email" name="email" required autoComplete="email" className={inputClass}
               value={email} onChange={(e) => setEmail(e.target.value)} />
           </Field>
-          <Field label="Password">
-            <input type="password" required minLength={8} maxLength={72}
+          <Field label={t('auth.password')}>
+            <input type="password" name="password" required minLength={8} maxLength={72}
               autoComplete={isLogin ? 'current-password' : 'new-password'} className={inputClass}
               value={password} onChange={(e) => setPassword(e.target.value)} />
           </Field>
-          {!isLogin && <p className="text-xs text-slate-500">At least 8 characters.</p>}
-          <button type="submit" disabled={busy} className={`${buttonClass} w-full`}>
-            {busy ? 'Please wait…' : isLogin ? 'Log in' : 'Sign up'}
+          {!isLogin && <p className="text-sm text-muted">{t('auth.passwordHint')}</p>}
+          <button type="submit" disabled={busy} aria-busy={busy} className={`${buttonClass} w-full`}>
+            {busy ? t('auth.pleaseWait') : isLogin ? t('auth.logIn') : t('auth.signUp')}
           </button>
-          <p className="text-center text-sm text-slate-500">
-            {isLogin ? 'New here? ' : 'Already have an account? '}
-            <Link to={isLogin ? '/register' : '/login'} className="font-semibold text-indigo-600 hover:underline">
-              {isLogin ? 'Create an account' : 'Log in'}
+          <p className="text-sm text-muted">
+            {isLogin ? t('auth.newHere') : t('auth.haveAccount')}{' '}
+            <Link to={isLogin ? '/register' : '/login'} className="link font-medium">
+              {isLogin ? t('auth.toRegister') : t('auth.toLogin')}
             </Link>
           </p>
+          {isLogin && <p className="border-t border-rule pt-3 text-sm text-muted">{t('auth.demo')}</p>}
         </form>
-        {isLogin && (
-          <p className="mt-4 text-center text-xs text-slate-500">Demo account is pre-filled.</p>
-        )}
-      </div>
+      </main>
     </div>
   )
 }

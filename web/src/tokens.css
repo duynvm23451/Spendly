@@ -1,0 +1,91 @@
+/* Dark matcha tokens: a full-screen stage that runs from near-black into deep moss;
+ * cream type, a soft serif display, and pale
+ * matcha-latte green for the action. @theme static makes each colour, face and
+ * radius a Tailwind utility (bg-paper, text-ink, font-display) and a CSS variable. */
+@theme static {
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.2rem;
+  --text-xl: 1.44rem;
+  --text-2xl: 1.728rem;
+  --text-3xl: 2.074rem;
+  --text-4xl: 3rem;
+  --text-poster: clamp(3rem, 7vw, 5.5rem);
+  --text-display-s: 1.44rem;
+  --text-display: 2.2rem;
+  --text-section: 1.44rem;
+  --text-title: 1rem;
+  --text-lead: 1.2rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* The stage: near-black at the top, deep moss at the bottom. */
+  --color-stage-top: oklch(15% 0.01 145);
+  --color-stage-mid: oklch(19% 0.035 145);
+  --color-stage-low: oklch(30% 0.085 143);
+  --color-stage-deep: oklch(38% 0.11 142);
+
+  /* Surfaces on the stage: cream tints at low alpha. */
+  --color-paper: oklch(17% 0.018 145);
+  --color-paper-2: oklch(95% 0.03 95 / 0.06);
+  --color-paper-3: oklch(95% 0.03 95 / 0.11);
+  --color-sheet: oklch(95% 0.03 95 / 0.05);
+  --color-field: oklch(95% 0.03 95 / 0.07);
+  --color-glass-edge: oklch(95% 0.03 95 / 0.13);
+  --color-glass-shine: oklch(95% 0.03 95 / 0.14);
+
+  /* Cream type */
+  --color-ink: oklch(95% 0.03 95);
+  --color-ink-2: oklch(88% 0.03 95);
+  --color-muted: oklch(74% 0.03 130);
+  --color-rule: oklch(95% 0.03 95 / 0.12);
+  --color-rule-2: oklch(95% 0.03 95 / 0.28);
+
+  /* The action: pale matcha latte, with near-black text on it. */
+  --color-accent: oklch(86% 0.09 135);
+  --color-accent-2: oklch(80% 0.105 137);
+  --color-accent-ink: oklch(18% 0.035 145);
+  --color-focus: oklch(86% 0.09 135);
+  /* State, in the same earthy, low-key family as the theme: latte cream (on track),
+     ochre (80%+), terracotta rose (over). They stand off the green by lightness rather
+     than loud hue. Checked with the dataviz validator on the card (#1d2f1d, all pairs):
+     CVD ΔE ≥ 18, normal-vision ΔE ≥ 21, 3:1 against the surface. *-text is a lighter step
+     that keeps 4.5:1 for small text even on the brightest green. Every state also has a word. */
+  --color-ok: #ece8d6;
+  --color-warn: #d8a23c;
+  --color-over: #bf5560;
+  --color-ok-text: #ece8d6;
+  --color-warn-text: #e2b35a;
+  --color-over-text: #efa49e;
+  /* Chart series: validated with the dataviz validator (dark, surface #17221a): L 0.48 to 0.7, chroma, 3:1 contrast pass. */
+  --color-series: #6fab52;
+  --color-error: #bf5560;
+  --color-success: #ece8d6;
+
+  /* Fraunces: a soft, heavy serif like the reference's "Matcha." (with Vietnamese).
+     Be Vietnam Pro for interface text and figures. */
+  --font-display: "Fraunces", ui-serif, Georgia, "Hiragino Mincho ProN", "Yu Mincho", serif;
+  --font-body: "Be Vietnam Pro", ui-sans-serif, system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --font-outlier: "Be Vietnam Pro", ui-sans-serif, system-ui, sans-serif;
+
+  --radius-card: 24px;
+  --radius-input: 12px;
+  --radius-pill: 999px;
+  --shadow-card: inset 0 1px 0 var(--color-glass-shine), 0 24px 48px -28px oklch(5% 0.02 145 / 0.8);
+  --tracking-display: -0.015em;
+}
+
+:root {
+  color-scheme: dark;
+  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px;
+  --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
+  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
+  --container: 1440px; --gutter: 64px; --gap-columns: 32px;
+  --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-grain: 350; --z-modal: 400;
+  --z-toast: 500; --z-tooltip: 600;
+  --rule-hair: 1px; --rule-bar: 2px;
+  --display-weight: 700;
+}

@@ -1,22 +1,25 @@
 import { Link } from 'react-router'
 import { api } from '../api'
 import { useMonth } from '../components/Layout'
+import { PaceChart, type PacePoint } from '../components/PaceChart'
 import { Card, EmptyState, ErrorBanner, PageHeader, Spinner } from '../components/ui'
-import { formatMonth, formatYen } from '../format'
-import type { BudgetStatus, ReportLine } from '../types'
+import { currentMonth, formatMonth, formatYen } from '../format'
+import { useT } from '../i18n'
+import type { Expense, ReportLine } from '../types'
 import { useLoad } from '../useLoad'
 
-// Colours per status. The thresholds themselves live in the Go API
-// (internal/report); the frontend only displays the status it receives.
-const statusStyle: Record<BudgetStatus, { bar: string; badge: string; label: string }> = {
-  OK: { bar: 'from-emerald-400 to-teal-500', badge: 'bg-emerald-50 text-emerald-700 ring-emerald-200', label: 'On track' },
-  WARNING: { bar: 'from-amber-400 to-orange-500', badge: 'bg-amber-50 text-amber-700 ring-amber-200', label: '80%+ used' },
-  OVER_BUDGET: { bar: 'from-rose-500 to-pink-600', badge: 'bg-rose-50 text-rose-700 ring-rose-200', label: 'Over budget' },
-}
-
+// The thresholds live in the Go API (internal/report); the screen only shows
+// the status it receives. Colour never carries the meaning alone: every row
+// says its status in words (status.OK / status.WARNING / status.OVER_BUDGET).
 export function Dashboard() {
   const { month } = useMonth()
-  const { data: report, error, loading } = useLoad(() => api.monthlyReport(month), [month])
+  const { t, tx, locale } = useT()
+  // The report gives the totals; the month's entries give the day-by-day pace.
+  const { data, error, loading } = useLoad(
+    () => Promise.all([api.monthlyReport(month), api.listExpenses(month)]),
+    [month],
+  )
+  const report = data?.[0]
 
   const lines = report?.categories ?? []
   const budgeted = lines.filter((l) => l.budget !== null)
@@ -26,40 +29,78 @@ export function Dashboard() {
 
   return (
     <>
-      <PageHeader title="Dashboard" subtitle={`Spending vs budget · ${formatMonth(month)}`} />
+      <PageHeader title={t('dash.title')} subtitle={t('dash.subtitle', { month: formatMonth(month, locale) })} />
       <ErrorBanner message={error} />
 
       {loading && !report ? (
-        <Spinner />
+        <Spinner rows={5} columns={5} />
       ) : report ? (
-        <div className="space-y-6">
-          <div className="grid gap-4 sm:grid-cols-3">
-            <Stat label="Total spent" value={formatYen(report.total_spent)} accent="from-indigo-500 to-violet-500" />
-            <Stat
-              label={remaining >= 0 ? 'Budget remaining' : 'Over total budget'}
-              value={formatYen(Math.abs(remaining))}
-              hint={`of ${formatYen(report.total_budget)} budgeted`}
-              accent={remaining >= 0 ? 'from-emerald-500 to-teal-500' : 'from-rose-500 to-pink-600'}
-            />
-            <Stat
-              label="Alerts"
-              value={String(alerts)}
-              hint={alerts === 1 ? 'category needs attention' : 'categories need attention'}
-              accent={alerts > 0 ? 'from-amber-500 to-orange-500' : 'from-slate-400 to-slate-500'}
-            />
-          </div>
+        <div className="space-y-8">
+          <Card>
+            <dl className="stats">
+              <div>
+                <dt>{t('dash.totalSpent')}</dt>
+                <dd>{formatYen(report.total_spent, locale)}</dd>
+              </div>
+              <div>
+                <dt>{remaining >= 0 ? t('dash.remaining') : t('dash.overTotal')}</dt>
+                <dd data-state={remaining < 0 ? 'over' : undefined}>{formatYen(Math.abs(remaining), locale)}</dd>
+                <dd className="hint">{t('dash.ofBudgeted', { amount: formatYen(report.total_budget, locale) })}</dd>
+              </div>
+              <div>
+                <dt>{t('dash.alerts')}</dt>
+                <dd>{alerts}</dd>
+                <dd className="hint">{alerts === 1 ? t('dash.alertsOne') : t('dash.alertsMany')}</dd>
+              </div>
+            </dl>
+          </Card>
+
+          {report.total_budget > 0 && data && (
+            <section aria-labelledby="pace-head">
+              <h2 id="pace-head">{t('chart.title')}</h2>
+              <p className="mb-3 mt-1 text-sm text-muted">{t('chart.subtitle')}</p>
+              <Card className="p-4 sm:p-6">
+                <PaceChart
+                  points={pacePoints(month, data[1], lines)}
+                  daysInMonth={daysIn(month)}
+                  budget={report.total_budget}
+                  monthLabel={formatMonth(month, locale)}
+                />
+              </Card>
+            </section>
+          )}
 
           {lines.length === 0 ? (
-            <EmptyState title="Nothing here yet">
-              Add an <Link to="/expenses" className="font-semibold text-indigo-600">expense</Link> or set a{' '}
-              <Link to="/budgets" className="font-semibold text-indigo-600">budget</Link> for this month.
+            <EmptyState title={t('dash.emptyTitle')}>
+              {tx('dash.emptyBody', {
+                expense: <Link to="/expenses" className="link">{t('dash.emptyExpense')}</Link>,
+                budget: <Link to="/budgets" className="link">{t('dash.emptyBudget')}</Link>,
+              })}
             </EmptyState>
           ) : (
-            <div className={`grid gap-4 sm:grid-cols-2 lg:grid-cols-3 ${loading ? 'opacity-60' : ''}`}>
-              {lines.map((line) => (
-                <CategoryCard key={line.category} line={line} />
-              ))}
-            </div>
+            <section aria-labelledby="ledger-head">
+              <h2 id="ledger-head" className="mb-3">{t('dash.ledger')}</h2>
+              <Card className={loading ? 'opacity-60' : ''}>
+                <table className="ledger ledger--stack">
+                  <thead>
+                    <tr>
+                      <th scope="col">{t('dash.colCategory')}</th>
+                      <th scope="col" className="num">{t('dash.colSpent')}</th>
+                      <th scope="col" className="num">{t('dash.colBudget')}</th>
+                      <th scope="col" className="num">{t('dash.colLeft')}</th>
+                      <th scope="col" className="w-2/7">{t('dash.colUsed')}</th>
+                      <th scope="col">{t('dash.colStatus')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lines.map((line, i) => (
+                      <LedgerRow key={line.category} line={line} index={i} />
+                    ))}
+                  </tbody>
+                </table>
+              </Card>
+              <p className="mt-2 text-sm text-muted">{t('dash.tickNote')}</p>
+            </section>
           )}
         </div>
       ) : null}
@@ -67,61 +108,79 @@ export function Dashboard() {
   )
 }
 
-function Stat({ label, value, hint, accent }: { label: string; value: string; hint?: string; accent: string }) {
-  return (
-    <Card className="relative overflow-hidden">
-      <div className={`absolute inset-x-0 top-0 h-1 bg-linear-to-r ${accent}`} />
-      <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">{label}</p>
-      <p className={`mt-2 bg-linear-to-r ${accent} bg-clip-text text-3xl font-extrabold tracking-tight text-transparent`}>
-        {value}
-      </p>
-      {hint && <p className="mt-1 text-xs text-slate-500">{hint}</p>}
-    </Card>
-  )
-}
+function LedgerRow({ line, index }: { line: ReportLine; index: number }) {
+  const { t, tx, locale } = useT()
 
-function CategoryCard({ line }: { line: ReportLine }) {
   if (line.budget === null || line.status === null || line.usage_percent === null) {
     return (
-      <Card>
-        <div className="flex items-start justify-between">
-          <h3 className="font-semibold text-slate-900">{line.category}</h3>
-          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 ring-1 ring-slate-200">
-            No budget
-          </span>
-        </div>
-        <p className="mt-3 text-2xl font-bold text-slate-900">{formatYen(line.spent)}</p>
-        <Link to="/budgets" className="mt-3 inline-block text-sm font-semibold text-indigo-600 hover:underline">
-          Set a budget →
-        </Link>
-      </Card>
+      <tr>
+        <td className="font-medium text-ink">{line.category}</td>
+        <td className="num" data-label={t('dash.colSpent')}>{formatYen(line.spent, locale)}</td>
+        <td className="num text-muted" data-label={t('dash.colBudget')}><span className="font-body">{t('dash.noBudget')}</span></td>
+        <td className="num" />
+        <td className="wide" />
+        <td className="wide">
+          <Link to="/budgets" className="link text-sm">{t('dash.setBudget')}</Link>
+        </td>
+      </tr>
     )
   }
 
-  const style = statusStyle[line.status]
   const over = line.spent - line.budget
+  const state = line.status === 'OVER_BUDGET' ? 'over' : line.status === 'WARNING' ? 'warning' : 'ok'
+  const share = Math.min(line.usage_percent, 100) / 100
+
   return (
-    <Card>
-      <div className="flex items-start justify-between gap-2">
-        <h3 className="font-semibold text-slate-900">{line.category}</h3>
-        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ${style.badge}`}>{style.label}</span>
-      </div>
-      <p className="mt-3 text-2xl font-bold text-slate-900">
-        {formatYen(line.spent)}
-        <span className="ml-1 text-sm font-medium text-slate-400">/ {formatYen(line.budget)}</span>
-      </p>
-      <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-slate-100">
-        <div
-          className={`h-full rounded-full bg-linear-to-r ${style.bar} transition-[width] duration-700`}
-          style={{ width: `${Math.min(line.usage_percent, 100)}%` }}
-        />
-      </div>
-      <div className="mt-2 flex justify-between text-xs text-slate-500">
-        <span>{line.usage_percent}% used</span>
-        <span className={over >= 0 ? 'font-semibold text-rose-600' : ''}>
-          {over > 0 ? `${formatYen(over)} over` : over === 0 ? 'Limit reached' : `${formatYen(Math.abs(over))} left`}
-        </span>
-      </div>
-    </Card>
+    <tr data-state={state}>
+      <td className="font-medium text-ink">{line.category}</td>
+      <td className="num" data-label={t('dash.colSpent')}>{formatYen(line.spent, locale)}</td>
+      <td className="num" data-label={t('dash.colBudget')}>{formatYen(line.budget, locale)}</td>
+      <td className="num left" data-label={t('dash.colLeft')}>
+        {over > 0 ? (
+          // The figure stays in mono; the word around it is body type, in the language's own order.
+          <span className="font-body">{tx('dash.over', { amount: <span className="num">{formatYen(over, locale)}</span> })}</span>
+        ) : over === 0 ? (
+          <span className="font-body">{t('dash.limitReached')}</span>
+        ) : (
+          formatYen(Math.abs(over), locale)
+        )}
+      </td>
+      <td className="wide">
+        <div className="flex items-center gap-3">
+          <div className="meter flex-1" data-state={state} role="img" aria-label={t('dash.usedAria', { pct: line.usage_percent })}>
+            <span style={{ width: `${share * 100}%`, '--i': index } as React.CSSProperties} />
+          </div>
+          <span className="num w-12 text-right text-sm">{line.usage_percent}%</span>
+        </div>
+      </td>
+      <td className="state wide text-sm font-medium">{t(`status.${line.status}`)}</td>
+    </tr>
   )
+}
+
+function daysIn(month: string): number {
+  const [y, m] = month.split('-').map(Number)
+  return new Date(y, m, 0).getDate()
+}
+
+// Cumulative spending per day, counting only categories that have a budget, so
+// the line ends at the same figure the "Budget remaining" stat is based on.
+// The current month stops at today; a future month has no points.
+function pacePoints(month: string, expenses: Expense[], lines: ReportLine[]): PacePoint[] {
+  const budgeted = new Set(lines.filter((l) => l.budget !== null).map((l) => l.category))
+  const days = daysIn(month)
+  const now = currentMonth()
+  const lastDay = month < now ? days : month === now ? new Date().getDate() : 0
+
+  const perDay = new Array<number>(days + 1).fill(0)
+  for (const e of expenses) {
+    if (e.type === 'EXPENSE' && budgeted.has(e.category)) perDay[Number(e.date.slice(8, 10))] += e.amount
+  }
+  const points: PacePoint[] = []
+  let running = 0
+  for (let day = 1; day <= lastDay; day++) {
+    running += perDay[day]
+    points.push({ day, spent: running })
+  }
+  return points
 }
