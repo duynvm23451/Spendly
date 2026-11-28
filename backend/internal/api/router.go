@@ -34,6 +34,7 @@ type Store interface {
 	ListBudgets(ctx context.Context, userID uint64) ([]store.Budget, error)
 	UpsertBudget(ctx context.Context, userID uint64, b store.Budget) error
 	DeleteBudget(ctx context.Context, userID uint64, category string) error
+	RenameBudget(ctx context.Context, userID uint64, from, to string, amount int64) (int64, error)
 }
 
 type handler struct {
@@ -79,6 +80,7 @@ func NewRouter(s Store, tokens *auth.Tokens, logger *slog.Logger) *gin.Engine {
 
 	authed.GET("/budgets", h.listBudgets)
 	authed.PUT("/budgets/:category", h.putBudget)
+	authed.PATCH("/budgets/:category", h.patchBudget)
 	authed.DELETE("/budgets/:category", h.deleteBudget)
 
 	authed.GET("/reports/monthly", h.monthlyReport)

@@ -2,9 +2,9 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 const (
@@ -12,16 +12,17 @@ const (
 	TypeExpense = "EXPENSE"
 )
 
+// Expense maps to the expenses table.
 type Expense struct {
-	ID        uint64
+	ID        uint64 `gorm:"primaryKey"`
 	UserID    uint64
-	Date      time.Time
+	Date      time.Time `gorm:"type:date"`
 	Type      string
 	Category  string
 	Amount    int64 // yen
 	Memo      string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	CreatedAt time.Time // set by GORM on Create
+	UpdatedAt time.Time // set by GORM on Create and Updates
 }
 
 // ExpenseInput is what a client may set; ID, owner and timestamps are not.
@@ -33,109 +34,88 @@ type ExpenseInput struct {
 	Memo     string
 }
 
-const expenseColumns = `id, user_id, date, type, category, amount, memo, created_at, updated_at`
-
-func scanExpense(row interface{ Scan(...any) error }) (Expense, error) {
-	var e Expense
-	err := row.Scan(&e.ID, &e.UserID, &e.Date, &e.Type, &e.Category, &e.Amount, &e.Memo, &e.CreatedAt, &e.UpdatedAt)
-	return e, err
+func (s *Store) CreateExpense(ctx context.Context, userID uint64, in ExpenseInput) (Expense, error) {
+	e := Expense{
+		UserID: userID, Date: in.Date, Type: in.Type,
+		Category: in.Category, Amount: in.Amount, Memo: in.Memo,
+	}
+	// INSERT ... ; GORM fills e.ID from LAST_INSERT_ID().
+	if err := s.db.WithContext(ctx).Create(&e).Error; err != nil {
+		return Expense{}, err
+	}
+	return e, nil
 }
 
-func (s *Store) CreateExpense(ctx context.Context, userID uint64, in ExpenseInput) (Expense, error) {
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO expenses (user_id, date, type, category, amount, memo) VALUES (?, ?, ?, ?, ?, ?)`,
-		userID, in.Date, in.Type, in.Category, in.Amount, in.Memo)
-	if err != nil {
-		return Expense{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Expense{}, err
-	}
-	return s.GetExpense(ctx, userID, uint64(id))
+// ownExpense scopes every expense query to one user: the IDOR guard.
+func (s *Store) ownExpense(ctx context.Context, userID, id uint64) *gorm.DB {
+	return s.db.WithContext(ctx).Model(&Expense{}).Where("id = ? AND user_id = ?", id, userID)
 }
 
 func (s *Store) GetExpense(ctx context.Context, userID, id uint64) (Expense, error) {
-	e, err := scanExpense(s.db.QueryRowContext(ctx,
-		`SELECT `+expenseColumns+` FROM expenses WHERE id = ? AND user_id = ?`, id, userID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Expense{}, ErrNotFound
-	}
-	return e, err
+	var e Expense
+	err := s.ownExpense(ctx, userID, id).Take(&e).Error
+	return e, notFound(err)
 }
 
 // ListExpenses returns one user's expenses in [from, to), newest first.
 func (s *Store) ListExpenses(ctx context.Context, userID uint64, from, to time.Time) ([]Expense, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+expenseColumns+` FROM expenses
-		 WHERE user_id = ? AND date >= ? AND date < ?
-		 ORDER BY date DESC, id DESC`, userID, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	out := []Expense{}
-	for rows.Next() {
-		e, err := scanExpense(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	err := s.db.WithContext(ctx).
+		Where("user_id = ? AND date >= ? AND date < ?", userID, from, to).
+		Order("date DESC, id DESC").
+		Find(&out).Error
+	return out, err
 }
 
 func (s *Store) UpdateExpense(ctx context.Context, userID, id uint64, in ExpenseInput) (Expense, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE expenses SET date = ?, type = ?, category = ?, amount = ?, memo = ?
-		 WHERE id = ? AND user_id = ?`,
-		in.Date, in.Type, in.Category, in.Amount, in.Memo, id, userID)
-	if err != nil {
-		return Expense{}, err
+	// A map (not a struct) so zero values are written too; GORM adds updated_at.
+	res := s.ownExpense(ctx, userID, id).Updates(map[string]any{
+		"date": in.Date, "type": in.Type, "category": in.Category, "amount": in.Amount, "memo": in.Memo,
+	})
+	if res.Error != nil {
+		return Expense{}, res.Error
 	}
 	// ClientFoundRows=true in the DSN: this counts matched rows, not changed rows.
-	if n, err := res.RowsAffected(); err != nil {
-		return Expense{}, err
-	} else if n == 0 {
+	if res.RowsAffected == 0 {
 		return Expense{}, ErrNotFound
 	}
 	return s.GetExpense(ctx, userID, id)
 }
 
 func (s *Store) DeleteExpense(ctx context.Context, userID, id uint64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM expenses WHERE id = ? AND user_id = ?`, id, userID)
-	if err != nil {
-		return err
+	res := s.db.WithContext(ctx).Where("id = ? AND user_id = ?", id, userID).Delete(&Expense{})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
+	if res.RowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
 }
 
 // MonthlySpending sums EXPENSE amounts per category in [from, to).
-// This is the query idx_expenses_user_type_date_cat_amt is built for.
+// GORM builds the same SQL as before, so idx_expenses_user_type_date_cat_amt
+// still serves it (see docs/explain.md):
+//
+//	SELECT category, SUM(amount) AS total FROM expenses
+//	WHERE user_id = ? AND type = 'EXPENSE' AND date >= ? AND date < ?
+//	GROUP BY category
 func (s *Store) MonthlySpending(ctx context.Context, userID uint64, from, to time.Time) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT category, SUM(amount) FROM expenses
-		 WHERE user_id = ? AND type = 'EXPENSE' AND date >= ? AND date < ?
-		 GROUP BY category`, userID, from, to)
+	var rows []struct {
+		Category string
+		Total    int64
+	}
+	err := s.db.WithContext(ctx).Model(&Expense{}).
+		Select("category, SUM(amount) AS total").
+		Where("user_id = ? AND type = ? AND date >= ? AND date < ?", userID, TypeExpense, from, to).
+		Group("category").
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := map[string]int64{}
-	for rows.Next() {
-		var category string
-		var total int64
-		if err := rows.Scan(&category, &total); err != nil {
-			return nil, err
-		}
-		out[category] = total
+	out := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		out[r.Category] = r.Total
 	}
-	return out, rows.Err()
+	return out, nil
 }

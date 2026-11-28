@@ -37,7 +37,7 @@ func (h *handler) listBudgets(c *gin.Context) {
 	}
 	out := make([]budgetResponse, 0, len(list))
 	for _, b := range list {
-		out = append(out, budgetResponse(b))
+		out = append(out, budgetResponse{Category: b.Category, Amount: b.Amount})
 	}
 	c.JSON(http.StatusOK, gin.H{"budgets": out})
 }
@@ -59,7 +59,7 @@ func (h *handler) putBudget(c *gin.Context) {
 		h.internalError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, budgetResponse(b))
+	c.JSON(http.StatusOK, budgetResponse{Category: b.Category, Amount: b.Amount})
 }
 
 func (h *handler) deleteBudget(c *gin.Context) {
@@ -75,5 +75,43 @@ func (h *handler) deleteBudget(c *gin.Context) {
 		h.internalError(c, err)
 	default:
 		c.Status(http.StatusNoContent)
+	}
+}
+
+type budgetPatchRequest struct {
+	Category string `json:"category" binding:"required"`
+	Amount   int64  `json:"amount" binding:"required,gt=0,lte=1000000000000"`
+}
+
+// patchBudget renames a budget and/or changes its amount:
+// PATCH /budgets/Food {"category": "Ăn uống", "amount": 40000}.
+// Expenses in the old category move to the new name in the same transaction.
+// PUT can't do this: its path *is* the category, so it can only upsert by name.
+func (h *handler) patchBudget(c *gin.Context) {
+	from, ok := parseCategory(c)
+	if !ok {
+		return
+	}
+	var req budgetPatchRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		badRequest(c, "category (1 to 50 characters) and amount (integer yen > 0) are required")
+		return
+	}
+	to := strings.TrimSpace(req.Category)
+	if to == "" || utf8.RuneCountInString(to) > 50 {
+		badRequest(c, "category must be 1 to 50 characters")
+		return
+	}
+
+	moved, err := h.store.RenameBudget(c.Request.Context(), currentUserID(c), from, to, req.Amount)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "budget not found"})
+	case errors.Is(err, store.ErrCategoryTaken):
+		c.JSON(http.StatusConflict, gin.H{"error": "a budget with that category already exists"})
+	case err != nil:
+		h.internalError(c, err)
+	default:
+		c.JSON(http.StatusOK, gin.H{"category": to, "amount": req.Amount, "moved_expenses": moved})
 	}
 }

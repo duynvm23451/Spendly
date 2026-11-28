@@ -44,19 +44,37 @@ Each entry gives the context, the decision, the alternatives that were rejected 
 - **PostgreSQL:** an equally good choice technically. MySQL was chosen to match the target environment.
 - **DynamoDB:** the monthly report is a `GROUP BY` with a date range, which is a natural fit for SQL and awkward in a key-value store.
 
-## ADR-004: Plain SQL with `database/sql`, no ORM
+## ADR-004: GORM for data access, goose for the schema
 
-**Decision:** Hand-written SQL in `internal/store`, using `go-sql-driver/mysql`.
+**Decision:**
+- `internal/store` uses **GORM** (`gorm.io/gorm` with `gorm.io/driver/mysql`) for queries.
+- **The schema stays in goose SQL migrations.** `AutoMigrate` is never called.
 
-**Why:**
-- There are 3 tables and about 12 queries. Every query is visible and can be checked with `EXPLAIN` (see `docs/explain.md`).
-- Index design in ADR-006 depends on knowing the exact SQL. An ORM hides that SQL.
-- Ownership checks (`WHERE id = ? AND user_id = ?`) are explicit in every query.
+*This replaces an earlier choice of hand-written `database/sql`. The switch was made on request; the HTTP handlers and tests did not change, because they only depend on the `api.Store` interface.*
+
+**Why GORM:**
+- It is the most widely used ORM in Go, so the code reads familiar to most Go teams.
+- Simple CRUD needs no `Scan` boilerplate: `Create`, `Take`, `Find`, `Updates` and `Delete`.
+
+**How the earlier concerns are handled:**
+- **The SQL stays visible and indexed.**
+  - Queries that matter use explicit `Where` / `Select` / `Group` clauses.
+  - The monthly report was checked with `db.ToSQL`: GORM produces the same statement as before, and `EXPLAIN` still shows a `range` scan on `idx_expenses_user_type_date_cat_amt` with `Using index`.
+- **Zero values are written.** Updates pass a `map`, not a struct, so an empty memo is saved. Struct updates skip zero values, a classic GORM trap.
+- **Ownership checks stay explicit.** Every expense query goes through `ownExpense` (`WHERE id = ? AND user_id = ?`), the IDOR guard.
+- **Errors don't leak GORM to callers.** `TranslateError` maps MySQL 1062 to `gorm.ErrDuplicatedKey`, and the store converts that and `ErrRecordNotFound` into its own `ErrEmailTaken` / `ErrNotFound`.
+- **Logs stay JSON.** GORM's text logger is silenced; the app logs through slog.
+- **One connection pool.** GORM wraps the existing `*sql.DB` (UTC, utf8mb4, `ClientFoundRows`, pool limits) instead of opening its own.
+- **Tested against real MySQL.** `go test -tags integration ./internal/store/` runs every store method against the compose MySQL 8.4.
+
+**Why not `AutoMigrate`:**
+- The index and `CHECK` constraints were designed and verified with `EXPLAIN`, and they must not change silently.
+- Migrations are reviewed SQL files that run as a separate step (ADR-009). `AutoMigrate` would alter tables at app startup, on every task.
 
 **Rejected:**
-- **GORM:** reflection-heavy. The SQL it generates is not obvious, and it hides errors behind zero values.
-- **sqlc:** a good fit and type-safe, but it adds a code-generation step. I would pick it once the query count grows.
-- **sqlx:** saves some `Scan` boilerplate, but the saving is too small to justify another dependency.
+- **Plain `database/sql`** (the original choice): the most explicit option, but more boilerplate.
+- **sqlc:** type-safe, generated from SQL files. It is the best fit if the query count grows, and the next choice to consider.
+- **ent:** schema-as-code with code generation. Too heavy for 3 tables.
 
 ## ADR-005: Money as integer yen (`BIGINT`), never float
 

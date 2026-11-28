@@ -162,4 +162,28 @@ func (f *fakeStore) DeleteBudget(_ context.Context, userID uint64, category stri
 	return nil
 }
 
+// RenameBudget mirrors the real store (exact-match names; MySQL's collation
+// is case-insensitive, which the integration test covers).
+func (f *fakeStore) RenameBudget(_ context.Context, userID uint64, from, to string, amount int64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.budgets[userID][from]; !ok {
+		return 0, store.ErrNotFound
+	}
+	if _, ok := f.budgets[userID][to]; ok && to != from {
+		return 0, store.ErrCategoryTaken
+	}
+	delete(f.budgets[userID], from)
+	f.budgets[userID][to] = amount
+	var moved int64
+	for id, e := range f.expenses {
+		if e.UserID == userID && e.Type == store.TypeExpense && e.Category == from {
+			e.Category = to
+			f.expenses[id] = e
+			moved++
+		}
+	}
+	return moved, nil
+}
+
 var _ Store = (*fakeStore)(nil)

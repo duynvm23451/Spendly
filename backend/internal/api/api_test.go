@@ -265,3 +265,50 @@ func jsonID(m map[string]any) string {
 	b, _ := json.Marshal(m["id"])
 	return string(b)
 }
+
+func TestRenameBudget(t *testing.T) {
+	s := newTestServer(t)
+	token := s.signup("alice@example.com")
+	s.do("PUT", "/api/budgets/Food", token, `{"amount":40000}`)
+	s.do("PUT", "/api/budgets/Rent", token, `{"amount":85000}`)
+	s.do("POST", "/api/expenses", token, `{"date":"2026-11-03","type":"EXPENSE","category":"Food","amount":1200}`)
+	s.do("POST", "/api/expenses", token, `{"date":"2026-10-03","type":"EXPENSE","category":"Food","amount":800}`)
+	s.do("POST", "/api/expenses", token, `{"date":"2026-11-25","type":"INCOME","category":"Food","amount":5000}`)
+
+	code, res := s.do("PATCH", "/api/budgets/Food", token, `{"category":"Ăn uống","amount":45000}`)
+	if code != http.StatusOK || res["category"] != "Ăn uống" || res["moved_expenses"] != float64(2) {
+		t.Fatalf("rename: %d %v (want 200, 2 expenses moved across months, income untouched)", code, res)
+	}
+
+	_, list := s.do("GET", "/api/budgets", token, "")
+	names := []string{}
+	for _, b := range list["budgets"].([]any) {
+		names = append(names, b.(map[string]any)["category"].(string))
+	}
+	if strings.Join(names, ",") != "Rent,Ăn uống" {
+		t.Errorf("budgets after rename = %v", names)
+	}
+	_, r := s.do("GET", "/api/reports/monthly?month=2026-11", token, "")
+	line := r["categories"].([]any)[1].(map[string]any)
+	if line["category"] != "Ăn uống" || line["spent"] != float64(1200) || line["budget"] != float64(45000) {
+		t.Errorf("report still matches expenses to the renamed budget: %v", line)
+	}
+
+	tests := []struct {
+		name, path, body string
+		want             int
+	}{
+		{"onto an existing budget", "/api/budgets/Rent", `{"category":"Ăn uống","amount":1}`, http.StatusConflict},
+		{"unknown budget", "/api/budgets/Nope", `{"category":"X","amount":1}`, http.StatusNotFound},
+		{"blank name", "/api/budgets/Rent", `{"category":"  ","amount":1}`, http.StatusBadRequest},
+		{"missing amount", "/api/budgets/Rent", `{"category":"Housing"}`, http.StatusBadRequest},
+		{"amount only (same name)", "/api/budgets/Rent", `{"category":"Rent","amount":90000}`, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if code, res := s.do("PATCH", tt.path, token, tt.body); code != tt.want {
+				t.Errorf("got %d %v, want %d", code, res, tt.want)
+			}
+		})
+	}
+}
