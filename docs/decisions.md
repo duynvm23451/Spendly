@@ -31,14 +31,19 @@ Each entry gives the context, the decision, the alternatives that were rejected 
 - **chi:** a thin router close to `net/http`, but it has no binding or validation.
 - **Echo:** feature-equivalent to Gin. It has a smaller community in Japan, and nothing it offers would make up for that.
 
-## ADR-003: MySQL 8.0
+## ADR-003: MySQL 8.4 LTS
 
-**Decision:** MySQL 8.0 on RDS (`db.t4g.micro`).
+**Decision:** MySQL 8.4 LTS on RDS (`db.t4g.micro`), and `mysql:8.4` locally so both run the same major version.
 
 **Why:**
 - It is the most common RDBMS for web services in Japan.
-- 8.0 enforces `CHECK` constraints (8.0.16+) and supports recursive CTEs and `EXPLAIN ANALYZE`, all used in this project.
+- MySQL 8 enforces `CHECK` constraints and supports recursive CTEs and `EXPLAIN ANALYZE`, all used in this project.
 - It is cheap on RDS with the Graviton `t4g` instance class.
+
+**Why 8.4 and not 8.0** (the original plan):
+- RDS MySQL 8.0 left standard support on 2026-07-31. Since 2026-08-01, every 8.0 instance is automatically enrolled in **paid RDS Extended Support**, billed per vCPU-hour (about $0.10/vCPU-h, so about +$0.20/h on the 2-vCPU `db.t4g.micro`). That alone is roughly 7× the instance price and would break the ¥2,000 budget.
+- 8.4 is the current LTS release. The app needs no changes: the Go driver, goose and every query work unchanged. The one notable 8.4 default, `caching_sha2_password` instead of `mysql_native_password`, is already supported by `go-sql-driver/mysql`.
+- The stack also sets `EngineLifecycleSupport: open-source-rds-extended-support-disabled`, so the instance can never be enrolled in paid Extended Support silently.
 
 **Rejected:**
 - **PostgreSQL:** an equally good choice technically. MySQL was chosen to match the target environment.
@@ -406,11 +411,32 @@ Stacks share values (VPC ID, subnet IDs, ECR URI) through `Outputs` with `Export
 
 ## ADR-022: Cost strategy
 
-**Estimate:** about **$73 (≈ ¥11,600) per month** if left running 24/7 in Tokyo (ALB ~$18.5, RDS ~$21, Fargate ARM64 ~$18, public IPv4 ~$14.6, the rest under $2).
+**Budget:** ¥2,000 for the whole project.
+
+**Hourly cost** (Tokyo, on-demand, 159 JPY/USD):
+
+| Running | ¥/hour |
+|---|---|
+| Base stack only (Phase 2) | ~4.7 |
+| Everything, dev mode (1 task) | ~11.4 |
+| Everything, demo mode (2 tasks) | ~14.1 |
+
+Every part is already at the smallest size AWS offers: `db.t4g.micro`, 20 GB gp3 (the MySQL minimum), and 0.25 vCPU / 0.5 GB Fargate tasks. So the bill depends on **hours running**, not on sizing.
 
 **Decision:**
-- **Deploy on demand.** Create the stacks for a demo, then delete them.
-- **Budget alert as a safety net.** The AWS Budgets alert stays at **¥2,000**, which is about 5 days of runtime if a stack is forgotten.
+- **Deploy per session, delete after.** `infra/stack.sh … down` deletes everything, RDS included, with no final snapshot (the data is seed data). A 4–5 hour session costs about ¥50–80.
+- **On interview day, create the stacks about 3 hours before**, not 2 days before. Creating everything takes about 15 minutes.
+- **Internal ALB reached through CloudFront VPC origins** (Phase 3). This removes the ALB's two public IPv4 addresses and keeps the ALB off the internet.
+- **`DesiredCount` parameter:** 1 task while developing, 2 for demos.
+- **Logs kept 7 days, ECR keeps 5 images.**
+- **Guardrails:** a budget with email alerts at 50%, 80% and 100% of the limit, plus a forecast alert (see ADR-026).
+- **Estimated total:** about **¥380** for the project (base testing ~¥25, Phase 3–5 ~¥170, practice ~¥140, interview day ~¥45).
+
+**Rejected:**
+- **Fargate Spot:** not available for ARM64. Moving to x86 Spot saves about ¥1/hour per task, and a task could be reclaimed mid-demo.
+- **MySQL in a Fargate container instead of RDS:** cheaper, but no durable storage and no backups. It would undo the "production-like" point of the project.
+- **VPC endpoints instead of public task IPs:** each interface endpoint costs more per hour than the IPv4 address it would replace.
+- **RDS MySQL 8.0:** in paid Extended Support since 2026-08-01 (see ADR-003).
 
 **Already cheap by design:**
 - **No NAT Gateway** saves about $45/month plus data processing charges.
@@ -420,8 +446,80 @@ Stacks share values (VPC ID, subnet IDs, ECR URI) through `Outputs` with `Export
 
 **What dominates the bill:** ALB, RDS, Fargate and public IPv4 cost roughly the same each, around $15–20/month apiece. The ALB and RDS cost the same whether there is traffic or not, which is why deleting the stacks between demos is the main cost control.
 
-**In production:** run Multi-AZ RDS and Fargate Savings Plans or a Compute Savings Plan. A NAT Gateway or VPC endpoints would replace the public task IPs; see the no-NAT ADR in Phase 2.
+**In production:** run Multi-AZ RDS and a Compute Savings Plan. A NAT Gateway or VPC endpoints would replace the public task IPs (ADR-023).
+
+## ADR-023: Network without a NAT Gateway
+
+**Decision:**
+- One VPC (`10.0.0.0/16`) across two AZs.
+- **Public subnets** (`10.0.0.0/24`, `10.0.1.0/24`) hold the ECS tasks. Each task gets a public IP so it can pull from ECR and reach Secrets Manager and CloudWatch Logs through the Internet Gateway.
+- **Private subnets** (`10.0.10.0/24`, `10.0.11.0/24`) hold RDS and, from Phase 3, the internal ALB. Their route table has only the local route: there is no path to or from the internet.
+- `MapPublicIpOnLaunch` is off. ECS assigns the public IP per task, so nothing else launched in those subnets gets one by accident.
+
+**Why no NAT Gateway:**
+- A NAT Gateway costs about $45/month per AZ before data charges. That is several times this project's whole budget.
+- A public IP is not the same as being reachable. The task's security group accepts the app port **from the ALB only** (ADR-024). Nothing on the internet can open a connection to a task.
+
+**In production:**
+- Tasks would move to private subnets behind a NAT Gateway, one per AZ for HA.
+- Or they would use VPC interface endpoints for ECR, Secrets Manager and CloudWatch Logs, plus an S3 gateway endpoint for ECR's image layers. Endpoints also keep that traffic off the internet.
+
+## ADR-024: Security groups as a chain
+
+**Decision:** each layer accepts traffic only from the security group in front of it. No rule names an IP range except where AWS services sit outside the VPC.
+
+```
+CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶ RDS SG
+                                      └──443──▶ AWS APIs (ECR, Secrets Manager, Logs)
+```
+
+| Group | Inbound | Outbound |
+|---|---|---|
+| ALB | from the CloudFront VPC origin (rule added in Phase 3) | 8080 to the ECS group only |
+| ECS | 8080 from the ALB group only | 443 to anywhere (AWS APIs, no NAT); 3306 to the RDS group |
+| RDS | 3306 from the ECS group only | none |
+
+**Details:**
+- **Rules reference groups, not IPs.** Task IPs change on every deploy; group membership does not.
+- **Cross-group rules are separate resources** (`SecurityGroupIngress` / `SecurityGroupEgress`). Inline rules in both the ALB and ECS groups would reference each other and create a circular dependency.
+- **Egress is restricted too.** CloudFormation's default "allow all outbound" is replaced. RDS has a single rule to `127.0.0.1/32`, which means no egress at all, because a database never opens connections.
+- **DNS still works.** Queries to the VPC's Amazon-provided resolver are not filtered by security groups.
+
+## ADR-025: Secrets and the database password
+
+**Decision:**
+- **Two Secrets Manager secrets, both generated by AWS** (`GenerateSecretString`). The values never appear in a template, a parameter, Git or the CI logs.
+  - `spendly/db`: `{"username","password"}`. A `SecretTargetAttachment` then adds `host`, `port` and `dbname` once RDS exists, so in Phase 3 ECS can inject `DB_HOST` from the same secret.
+  - `spendly/jwt`: a 64-character signing key.
+- **RDS reads its master password** through a dynamic reference: `{{resolve:secretsmanager:…:password}}`.
+- **ECS injects both secrets** into the task as environment variables through the task definition's `secrets` field (Phase 3). The app only ever reads env vars (ADR in Phase 1 config).
+
+**Rejected: `ManageMasterUserPassword: true`** (RDS manages the secret itself):
+- RDS then rotates the password automatically, every 7 days by default.
+- An ECS task reads secrets only when it starts. After a rotation, running tasks keep the old password and fail on their next new DB connection until they are redeployed.
+- Using it correctly needs the app to re-read the secret on an authentication error. That is extra code with no benefit for a project that is created and deleted per session.
+
+**Trade-offs, recorded:**
+- **No rotation.** *In production:* enable rotation and either redeploy the service after each rotation, or have the app reload the secret when MySQL rejects the password.
+- **The app connects as the master user.** *In production:* a migration would create a least-privilege app user (DML only, no DDL). The migrate task would keep the master credentials.
+- **No TLS to RDS yet.** Traffic never leaves the VPC. *In production:* set `require_secure_transport=ON` and enable TLS in the driver config.
+
+## ADR-026: Budget alert in the base stack
+
+**Decision:** the AWS Budgets budget lives in `spendly-base`, not in the app stack.
+- **Limit:** $13/month, about ¥2,000. AWS Budgets uses the account's billing currency, which is USD for most accounts.
+- **Alerts:** email at 50%, 80% and 100% of actual spend, plus 100% of forecasted spend.
+- **Gross cost:** credits and refunds are excluded, so the alert still fires on an account whose free-tier credits cover the bill.
+- **No address in Git:** the alert email is a parameter supplied at deploy time (`ALERT_EMAIL`).
+
+**Why the base stack:** RDS starts billing as soon as Phase 2 is deployed, so the guardrail has to exist from the very first deploy.
+
+## ADR-027: Stack lifecycle choices
+
+- **RDS:** `DeletionPolicy: Delete` with no final snapshot, `DeletionProtection: false` and 1-day automated backups. The stack is created and deleted per session, and the data is re-seeded each time. *In production:* deletion protection on, a final snapshot, and 7 days or more of backups.
+- **ECR:** `ImageTagMutability: IMMUTABLE`, because images are tagged with the git SHA and a tag must never point at different code. `EmptyOnDelete: true`, so deleting the stack does not fail on a non-empty repository. Scan on push is enabled, and a lifecycle rule keeps the last 5 images.
+- **Exports:** VPC, subnets, security groups, DB endpoint, secret ARNs and the ECR URI are exported for the app stack's `Fn::ImportValue`. While an export is in use, CloudFormation refuses to delete or change it, which protects the base stack from being torn down under a running app. Delete the app stack first.
 
 ---
 
-*To be added in later phases:* no NAT Gateway, Secrets Manager, GitHub OIDC, zero-downtime deploys.
+*To be added in later phases:* GitHub OIDC, zero-downtime deploys.

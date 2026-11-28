@@ -293,8 +293,8 @@ export const ja: Messages = {
   'month.prevYear': '前の年',
   'month.nextYear': '次の年',
 
-  'auth.tagline1': '支出を記録して、',
-  'auth.tagline2': '予算内に収める。',
+  'auth.tagline1': '支出を見える化。',
+  'auth.tagline2': '予算内に収めよう。',
   'auth.welcomeBack': 'おかえりなさい',
   'auth.createAccount': 'アカウント作成',
   'auth.email': 'メールアドレス',

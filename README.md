@@ -33,7 +33,7 @@ flowchart LR
                 ecs2[ECS Fargate task<br/>Go API]
             end
             subgraph priv[Private subnets]
-                rds[(RDS MySQL 8.0)]
+                rds[(RDS MySQL 8.4)]
             end
         end
 

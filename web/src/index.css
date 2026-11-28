@@ -224,7 +224,12 @@
     animation: fade-in 900ms var(--ease-out) both;
   }
   @media (max-width: 64rem) { .poster-photo { display: none; } }
-  .poster-title { font: 700 var(--text-poster)/1 var(--font-display); letter-spacing: -0.02em; color: var(--color-ink); }
+  .poster-title { font: 700 var(--text-poster)/1 var(--font-display); letter-spacing: -0.02em; color: var(--color-ink); text-wrap: balance; }
+  /* Japanese has no spaces, so the browser may break between any two characters.
+     auto-phrase breaks only between natural phrases; CJK glyphs are wider, so the
+     title steps down a size and gets a little more leading. */
+  :lang(ja) .poster-title { font-size: clamp(2.5rem, 5vw, 4.25rem); line-height: 1.15; letter-spacing: 0; word-break: auto-phrase; }
+  :lang(ja) h1, :lang(ja) h2 { word-break: auto-phrase; }
   .tagline { font: 300 var(--text-lg)/1.45 var(--font-display); color: var(--color-ink-2); }
 
   /* Phones: each ledger row restacks as a labelled block. */
