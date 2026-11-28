@@ -1,0 +1,62 @@
+# Local development: MySQL + migrate + seed + API, in that order.
+#   docker compose up --build
+# Credentials here are local-only; on AWS they come from Secrets Manager.
+
+x-app: &app
+  build: ./backend
+  image: spendly:local
+  environment: &app-env
+    DB_HOST: mysql
+    DB_PORT: "3306"
+    DB_USER: spendly
+    DB_PASSWORD: spendly-local
+    DB_NAME: spendly
+
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root-local
+      MYSQL_DATABASE: spendly
+      MYSQL_USER: spendly
+      MYSQL_PASSWORD: spendly-local
+    ports:
+      - "3307:3306" # 3307 on the host to avoid clashing with a local MySQL
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # TCP to 127.0.0.1: the temporary server used during first-time init
+      # listens on a socket only, so this passes only when MySQL is really ready.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uspendly", "-pspendly-local"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *app
+    command: ["/app/migrate"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  seed:
+    <<: *app
+    command: ["/app/seed"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      JWT_SECRET: local-dev-secret-at-least-32-bytes-long
+      JWT_TTL: 24h
+    ports:
+      - "8080:8080"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+volumes:
+  mysql-data:

@@ -1,0 +1,3 @@
+# Build context is backend/ only, so web/ and infra/ are never sent to Docker.
+*.md
+.env

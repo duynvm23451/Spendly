@@ -1,0 +1,427 @@
+# Architecture Decision Records
+
+Each entry gives the context, the decision, the alternatives that were rejected and why. Entries for later phases are added when those phases are built.
+
+---
+
+## ADR-001: Go for the API
+
+**Decision:** Go 1.27.
+
+**Why:**
+- Go compiles to one static binary, so the container needs no language runtime, only a small base image (Alpine, ~8 MB).
+- It starts in milliseconds, which helps ECS rolling deploys and health checks.
+- The standard library covers HTTP servers, `database/sql`, `log/slog` and signal handling, so few dependencies are needed.
+
+**Rejected:**
+- **Node.js / Python:** both need a runtime in the image and have a larger dependency surface.
+- **Java / Kotlin:** heavier memory use and slower cold start on a 0.25 vCPU Fargate task.
+
+## ADR-002: Gin as the HTTP framework
+
+**Decision:** `github.com/gin-gonic/gin`.
+
+**Why:**
+- It is the most widely used Go web framework, including at Japanese companies, so reviewers recognise it.
+- Request binding and validation through struct tags (`binding:"required,oneof=INCOME EXPENSE"`) removes a lot of hand-written checks.
+- Middleware chaining and route groups make "these routes require auth" a single line.
+
+**Rejected:**
+- **`net/http` only:** since Go 1.22, `ServeMux` handles `GET /expenses/{id}`, so routing alone is no longer a reason to add a framework. Without one, though, JSON binding, validation and error responses would all be hand-written. This is the most credible alternative.
+- **chi:** a thin router close to `net/http`, but it has no binding or validation.
+- **Echo:** feature-equivalent to Gin. It has a smaller community in Japan, and nothing it offers would make up for that.
+
+## ADR-003: MySQL 8.0
+
+**Decision:** MySQL 8.0 on RDS (`db.t4g.micro`).
+
+**Why:**
+- It is the most common RDBMS for web services in Japan.
+- 8.0 enforces `CHECK` constraints (8.0.16+) and supports recursive CTEs and `EXPLAIN ANALYZE`, all used in this project.
+- It is cheap on RDS with the Graviton `t4g` instance class.
+
+**Rejected:**
+- **PostgreSQL:** an equally good choice technically. MySQL was chosen to match the target environment.
+- **DynamoDB:** the monthly report is a `GROUP BY` with a date range, which is a natural fit for SQL and awkward in a key-value store.
+
+## ADR-004: Plain SQL with `database/sql`, no ORM
+
+**Decision:** Hand-written SQL in `internal/store`, using `go-sql-driver/mysql`.
+
+**Why:**
+- There are 3 tables and about 12 queries. Every query is visible and can be checked with `EXPLAIN` (see `docs/explain.md`).
+- Index design in ADR-006 depends on knowing the exact SQL. An ORM hides that SQL.
+- Ownership checks (`WHERE id = ? AND user_id = ?`) are explicit in every query.
+
+**Rejected:**
+- **GORM:** reflection-heavy. The SQL it generates is not obvious, and it hides errors behind zero values.
+- **sqlc:** a good fit and type-safe, but it adds a code-generation step. I would pick it once the query count grows.
+- **sqlx:** saves some `Scan` boilerplate, but the saving is too small to justify another dependency.
+
+## ADR-005: Money as integer yen (`BIGINT`), never float
+
+**Decision:** Every amount is an `int64` holding yen. Budget percentages are computed with integer math.
+
+**Why:**
+- Yen has no minor unit, so an integer is the exact representation.
+- `float64` cannot represent most decimal values exactly, and errors build up when summed.
+- The 80% check is `spent*100 >= budget*80` instead of `spent/budget >= 0.8`.
+- JSON `1500.5` fails to decode into `int64`, so the API rejects fractional yen with a 400 before any logic runs.
+
+**Details:**
+- `amount` is always positive; `type` (`INCOME` / `EXPENSE`) carries the sign. A DB `CHECK (amount > 0)` enforces this, so there is never "an EXPENSE of −500".
+- Each amount is capped at 1 trillion yen. This keeps sums and `spent*100` far below the `int64` limit.
+
+**Rejected:**
+- **`DECIMAL`:** only needed for currencies with cents. It would also need a decimal library in Go.
+
+## ADR-006: Index for the monthly report
+
+**Decision:** `INDEX (user_id, type, date, category, amount)`. The month filter is a half-open range: `date >= ? AND date < ?`.
+
+**Why:**
+- Equality columns come first, then the range column, then the columns that make the index covering.
+- Measured on 100k rows for one user: rows read dropped from 100,023 to 3,027 and time from ~164 ms to ~2.6 ms. Full details are in `docs/explain.md`.
+
+**Rejected:**
+- **`WHERE MONTH(date) = ?`:** putting a function on the column means the index can't be searched by date. Measured: 80,020 rows read.
+- **`(user_id, date)` only:** the index would no longer be covering, so MySQL would still read each matching table row to get `type`, `category` and `amount`.
+
+## ADR-007: Backend package layout
+
+**Decision:** inside `backend/` (the repository layout is in ADR-019):
+- `cmd/{api,migrate,seed}`: three small `main` packages.
+- `internal/store`: SQL.
+- `internal/report`: pure business rules.
+- `internal/auth`: bcrypt and JWT.
+- `internal/api`: Gin handlers.
+
+**Why:**
+- Each package has one job, and at this size there is nothing to gain from more layers.
+- The budget rules (`report.Build`, `report.StatusFor`) have no DB code, so their tests are plain table tests.
+- The only interface is `api.Store`. It exists so handler tests can use an in-memory fake.
+
+**Rejected:**
+- **Clean or hexagonal architecture** (domain / usecase / repository / adapter): four layers of indirection for three tables. This would be hard to justify in review.
+
+## ADR-008: Authentication with JWT (HS256) and bcrypt
+
+**Decision:**
+- `POST /auth/register` and `POST /auth/login` return a 24h HS256 JWT. All data routes require `Authorization: Bearer <token>`.
+- Passwords are hashed with bcrypt at the default cost.
+- `JWT_SECRET` comes from Secrets Manager.
+
+**Why JWT:**
+- Verification is stateless. Any of the 2+ ECS tasks can verify a token without a shared session store, and tasks are replaced freely during rolling deploys.
+
+**Security details:**
+- **Ownership:** every query on user data includes `user_id`. Another user's expense returns **404, not 403**, so a caller can't tell whether an ID exists (IDOR protection). This is covered by `TestCannotAccessOtherUsersExpense`.
+- **Login errors:** "invalid email or password" is the same message whether the email exists or not. For an unknown email the server still runs a bcrypt compare against a dummy hash, so response time doesn't reveal which emails are registered.
+- **Password length:** 8–72 bytes. Over 72 is rejected, because bcrypt only uses the first 72 bytes.
+- **Algorithm:** `jwt.WithValidMethods(["HS256"])` blocks `alg: none` and algorithm-confusion tokens. This is covered by a unit test.
+- **Emails:** stored in lowercase, with a `UNIQUE` index.
+
+**Accepted trade-offs:**
+- **No revocation.** Logout means the client deletes the token, and a stolen token stays valid until it expires.
+  - *In production:* a short access token (about 15 min) plus a refresh token stored in the DB, which can be revoked.
+- **No rate limiting on login.**
+  - *In production:* an AWS WAF rate-based rule on the ALB, so no application code is needed.
+
+**Rejected:**
+- **Server-side sessions** (DB or Redis): these support real logout, but they cost a lookup on every request, or need ElastiCache, which adds cost and another component.
+- **Amazon Cognito:** the right choice for a real product. Here it would hide the auth logic this project is meant to show.
+
+## ADR-009: Migrations as a separate step (`cmd/migrate`)
+
+**Decision:** goose migrations are embedded in a `migrate` binary that ships in the same image as the API.
+- **Locally:** compose runs `migrate`, then `seed`, then `api`.
+- **On AWS:** a one-off ECS task with the command override `/app/migrate` runs before the service update (Phase 4).
+
+**Why:**
+- Separating migrations from app startup is the mainstream practice.
+- A slow or failing migration fails the pipeline instead of crash-looping every task.
+- RDS sits in a private subnet with no NAT or bastion, so a GitHub runner cannot reach it. A one-off ECS task runs inside the VPC.
+- One image means the schema and the code that uses it always come from the same commit.
+
+**Details:**
+- **Lock:** `goose.WithLocker(lock.NewMySQLTableLocker())` takes a table-based lock. If two pipelines run `migrate` at once, the second one waits.
+- **Rolling deploys:** old tasks keep serving while the new schema is live, so migrations must be backward-compatible (expand/contract).
+  - Adding a column is fine.
+  - Renaming or dropping one takes two deploys: first deploy code that no longer uses the column, then drop it.
+- **Down migrations exist** and were exercised for 00004 (see `docs/explain.md`).
+
+**Rejected:**
+- **Migrating on app startup:** fewer moving parts, but every new task runs it. A long migration then delays health checks, and the app's DB user needs DDL rights.
+- **The goose CLI in CI:** CI cannot reach the private RDS instance.
+
+## ADR-010: Seed data as an idempotent command
+
+**Decision:** `cmd/seed` creates `demo@spendly.local` / `demo-password-123` with this month's and last month's data, all in one transaction. It does nothing if the user already exists.
+
+**Why:**
+- Dates are computed relative to today, so the demo always shows the current month.
+- The current month is tuned to show every report state: WARNING (Food 85%), OVER_BUDGET (Transport 112%, Rent exactly 100%), OK, and a category with no budget.
+- Running it twice is safe, so it can sit in compose's start-up chain.
+
+**Rejected:**
+- **Seed rows inside a goose migration:** demo data does not belong in the schema history of a real database.
+
+## ADR-011: Budget model and the report API
+
+**Decision:**
+- **One standing monthly budget per category,** with primary key `(user_id, category)`.
+  - *Trade-off:* changing a budget also changes how past months are judged.
+  - *To fix later:* key budgets by `(user_id, month, category)`.
+- **`category` is free text,** and budgets match on it.
+  - *To fix later:* a `categories` table with foreign keys is the first normalization step.
+- **`?month=YYYY-MM` is required** on both `GET /expenses` and `GET /reports/monthly`.
+  - There is no "current month" default, because "now" differs between UTC (the server) and JST (the user) for 9 hours around month end.
+- **Status rules:**
+  - `spent >= budget`: `OVER_BUDGET`
+  - `spent*100 >= budget*80`: `WARNING`
+  - otherwise: `OK`
+  - no budget: `null`
+- **Sum in SQL, apply rules in Go:** SQL only returns `SUM(amount)` per category, and `report.Build` applies the rules. Keeping the rules out of SQL makes them unit-testable.
+
+## ADR-012: Health check includes the database
+
+**Decision:** `GET /healthz` runs `db.PingContext` with a 2s timeout and returns 503 if it fails.
+
+**Why:**
+- A task that cannot reach the DB cannot serve any real request, so the ALB should stop sending it traffic.
+
+**Trade-off:**
+- If RDS itself goes down, *every* task fails the check, and ECS keeps replacing tasks that cannot get better on their own. The ALB "fails open" when all targets are unhealthy, so it still routes traffic, but users get errors either way.
+- *Alternative:* a shallow liveness check plus a separate readiness check. This only works where the orchestrator separates the two, as Kubernetes does. ECS with an ALB has only one health check per target group, so the DB check stays and the risk is written down here.
+
+**Logging:**
+- Successful health checks are logged at DEBUG. The ALB polls every few seconds per task and would otherwise flood CloudWatch Logs.
+
+## ADR-013: Graceful shutdown
+
+**Decision:**
+- The server uses `http.Server` with `signal.NotifyContext(SIGTERM, SIGINT)`.
+- On a signal it calls `srv.Shutdown` with a 20s timeout. This stops accepting new connections and waits for in-flight requests to finish.
+
+**Why:**
+- **Order of events when ECS stops a task:**
+  1. ECS deregisters the task from the target group.
+  2. The ALB stops sending it new requests and waits out the deregistration delay.
+  3. ECS sends SIGTERM.
+  4. After `stopTimeout` (30s by default), ECS sends SIGKILL.
+- The shutdown timeout (20s) must stay below `stopTimeout`. Otherwise requests that are still running get killed mid-response.
+- **Other server timeouts:**
+  - `ReadHeaderTimeout`: protects against slowloris.
+  - `IdleTimeout` of 65s: longer than the ALB's 60s idle timeout. The ALB therefore always closes idle keep-alive connections first, which avoids sporadic 502s.
+- **Verified:** `docker compose stop api` logs `"shutdown signal received, draining"` and then `"server stopped cleanly"`, with exit code 0.
+
+## ADR-014: Container image: multi-stage build, Alpine, non-root
+
+**Decision:**
+- **Build stage:** `golang:1.27` compiles a static binary (`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`).
+- **Runtime stage:** `alpine:3.24` with a dedicated system user `app`.
+- **Size:** 43.8 MB in total: the three binaries (api 22 MB, migrate 7 MB, seed 6 MB) plus Alpine. The binaries are owned by root and are read-only for `app`, so a compromised process cannot overwrite them.
+
+**Why:**
+- **Multi-stage:** the Go toolchain (~800 MB) stays in the build stage. Only the compiled binaries are copied into the final image.
+- **Alpine:** the most widely used small base image (~8 MB). It ships CA certificates. It also has a shell, so `docker exec -it <container> sh` or ECS Exec can be used to debug.
+- **Non-root:** `adduser -S app` plus `USER app`. Anyone who exploits the app gets an unprivileged user, not root.
+- The image uses `CMD`, not `ENTRYPOINT`, so an ECS command override or compose can run `/app/migrate` or `/app/seed` from the same image.
+- `--platform=$BUILDPLATFORM` with `GOARCH` cross-compiles natively. This keeps an ARM64 (Graviton) Fargate build fast if we choose it in Phase 3.
+
+**Rejected:**
+- **Distroless** (`gcr.io/distroless/static`): a Google base image with no shell and no package manager, which leaves less to attack. It is a good production choice, but debugging requires extra tooling. Alpine keeps the image small and is easier to work with and explain.
+- **`scratch`** (an empty image): the smallest option, but CA certificates and the user setup have to be copied in by hand, and there is no shell at all.
+
+*In production:* run image scanning (ECR scan on push) and keep Alpine patched by rebuilding regularly. Moving to distroless is the next hardening step.
+
+## ADR-015: Frontend stack: React + Vite + TypeScript + Tailwind
+
+**Decision:**
+- A single-page app in `/web`.
+- **Dependencies:**
+  - Runtime: `react`, `react-dom` and `react-router`.
+  - Build only: Vite, TypeScript, Tailwind CSS 4.
+
+**Why:**
+- **Vite:** fast dev server, and its production build gives files hashed names, which ADR-017 relies on for caching.
+- **TypeScript:** `src/types.ts` mirrors the API's JSON, so a renamed field breaks the build instead of failing in production.
+- **Tailwind:** styles live next to the markup, with no CSS files to name or organise. Repeated class sets are kept as constants in `components/ui.tsx`.
+- **Data fetching:**
+  - `fetch` plus one 30-line hook (`useLoad`). It handles loading and error state, and it drops responses that arrive after the user has already switched month.
+  - Four pages don't justify a state library.
+- **"Now" comes from the browser:** the browser picks the current month in the user's own time zone (JST). The API never guesses it (see ADR-011).
+
+**Rejected:**
+- **Next.js:** server rendering would need a Node server, so S3 alone could no longer host the frontend.
+- **Redux / TanStack Query:** useful at scale, but extra concepts for four pages.
+- **A component library (MUI, shadcn/ui):** more to explain than it saves here.
+
+**Note:** the login page pre-fills the demo account to make the demo easy. A real product would remove that.
+
+## ADR-016: One origin, with the API under `/api/*`
+
+**Decision:**
+- The browser only ever talks to one origin. CloudFront serves the SPA from S3 and routes `/api/*` to the ALB.
+- **The Go routes live under `/api`,** because CloudFront forwards the path unchanged.
+- **`/healthz` stays at the root,** because the ALB health check calls the task directly, not through CloudFront.
+- **Locally,** the Vite dev server proxies `/api` to `localhost:8080`, which reproduces the same one-origin setup.
+
+**Why:**
+- **No CORS:** no preflight `OPTIONS` requests, no `Access-Control-*` headers, and no allowed-origin list to keep in sync between environments.
+- **Free HTTPS:** the default `*.cloudfront.net` certificate gives viewers HTTPS without a custom domain or ACM.
+- **Same paths everywhere:** relative URLs (`/api/...`) work unchanged in dev and prod. There is no API base URL to configure at build time.
+
+**Rejected:**
+- **Separate domains** (`app.example.com` and `api.example.com`): these need CORS, and every API call from the SPA becomes a cross-origin request.
+- **A CloudFront Function that strips `/api`:** it adds one more moving part, and local paths would differ from production.
+
+**Trade-off and production plan:**
+- The hop from CloudFront to the ALB is plain HTTP, because HTTPS on the ALB needs a domain and an ACM certificate.
+- *In production:* use a custom domain, an ACM certificate on the ALB, and set CloudFront's origin protocol to HTTPS only.
+
+**Phase 3 plan for direct ALB access:**
+- The ALB security group will allow only the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing`.
+- A listener rule will require a secret `X-Origin-Verify` header that only CloudFront sends.
+- Together these stop anyone from calling the ALB directly and bypassing CloudFront.
+
+## ADR-017: S3 + CloudFront hosting details (built in Phase 3)
+
+**Decision:**
+- **Private S3 bucket:** access is granted only to CloudFront, through Origin Access Control (OAC).
+- **Caching:**
+  - Default behavior (S3): cached.
+  - `/api/*` behavior (ALB): uses the managed `CachingDisabled` policy, and forwards the `Authorization` header to the ALB.
+- **SPA fallback:** handled by a **CloudFront Function on the default behavior only.**
+  - It rewrites any path without a file extension (`/expenses`) to `/index.html`.
+
+**Why a function, not "custom error responses":**
+- Custom error responses (403/404 → `/index.html`, 200) apply to the *whole distribution*.
+- A real API 404 such as `GET /api/expenses/999` would then come back as `200 text/html`, and the SPA would misread it.
+- The function runs only on the S3 behavior, so API status codes pass through untouched.
+
+**Cache headers set at upload time:**
+- **`assets/*`** (file names contain a content hash): `Cache-Control: public, max-age=31536000, immutable`.
+- **`index.html`:** `Cache-Control: no-cache`.
+- **Deploys:** they only need to invalidate `/index.html`. Old hashed assets keep working for users who still have the previous `index.html` open.
+
+**Rejected:**
+- **S3 static website hosting:** it needs a public bucket and serves only HTTP.
+- **OAI (Origin Access Identity):** the legacy predecessor of OAC.
+
+## ADR-018: JWT stored in localStorage
+
+**Decision:** the SPA keeps the token in `localStorage` and sends `Authorization: Bearer <token>`. A 401 from the API clears the token and returns the user to the login page.
+
+**Why:**
+- The backend stays unchanged.
+- The flow is easy to read and explain.
+- No CSRF handling is needed, because the browser never attaches the token by itself.
+
+**Trade-off:**
+- Any XSS on the page can read the token.
+- **Mitigations:**
+  - React escapes all rendered text.
+  - There is no `dangerouslySetInnerHTML`.
+  - There are no third-party scripts.
+  - Tokens expire after 24 hours.
+
+**In production:**
+- An `httpOnly; Secure; SameSite=Strict` cookie, which JavaScript cannot read. Because the app is same-origin (ADR-016), this is a small backend change.
+- A Content-Security-Policy header set by a CloudFront response-headers policy.
+- Short-lived access tokens with refresh tokens (ADR-008).
+
+## ADR-019: Monorepo with sibling `backend/`, `web/`, `infra/`
+
+**Decision:** one repository with three top-level parts at the same level:
+
+```
+backend/   Go API, migrations, Dockerfile (build context = backend/)
+web/       React SPA
+infra/     CloudFormation templates
+docs/      shared docs
+docker-compose.yml   runs the whole stack locally
+```
+
+**Why:**
+- **Clear layout:** each part is visibly independent, and none sits "inside" another. Earlier, the Go code lived at the repository root, which made `web/` look like part of the backend.
+- **Separate pipelines:** each part gets its own GitHub Actions workflow, filtered with `paths:`. A CSS change does not rebuild the API image, and a Go change does not redeploy the SPA.
+- **Atomic changes:** a feature that touches the API and the UI ships in one commit and one PR, so the two never drift apart.
+- **One OIDC role:** a single repository means a single trust policy (`repo:<owner>/spendly:ref:refs/heads/main`).
+- **Smaller Docker build context:** it is `backend/` only, so `web/node_modules` is never sent to the Docker daemon.
+
+**Rejected:**
+- **Go code at the repository root** with `web/` as a subfolder: common in Go projects, but confusing to read.
+- **One repository per part:** the right model for separate teams. Here it would triple the CI and OIDC setup, and cross-cutting changes would need coordinated PRs.
+
+## ADR-020: Infrastructure as code with CloudFormation
+
+**Decision:** plain CloudFormation YAML in `infra/`, deployed with `aws cloudformation deploy`. It is split into three stacks by lifecycle:
+
+| Stack | Contents | Changes |
+|---|---|---|
+| `spendly-base` | VPC, subnets, security groups, RDS, secrets, ECR | Rarely; holds the data |
+| `spendly-app` | ALB, ECS, logs, alarm, S3, CloudFront, budget | Often |
+| `spendly-cicd` | GitHub OIDC provider and deploy role | Once |
+
+Stacks share values (VPC ID, subnet IDs, ECR URI) through `Outputs` with `Export` / `Fn::ImportValue`.
+
+**Why CloudFormation:**
+- **AWS manages state.** There is no state file to store, lock or lose. The original plan's "local Terraform state" risk disappears.
+- **Automatic rollback.** A failed create or update rolls the stack back to its last good state, instead of stopping halfway.
+- **Change sets** preview every create, replace or delete before it runs. They play the same role as `terraform plan`.
+- **Native features** that keep secrets out of the template entirely:
+  - `ManageMasterUserPassword` on RDS stores the DB password in Secrets Manager.
+  - `GenerateSecretString` creates the JWT secret.
+- **Familiar to the author.** CloudFormation is core material for the AWS DevOps Engineer Professional exam.
+
+**Why three stacks:**
+- **Order of creation.** The ECS service cannot reach a steady state until an image exists in ECR. So the order is: `base` (ECR), push the image, then `app`.
+- **Blast radius.** Updating the ALB or ECS can never touch the database.
+- **Deletion.** `app` can be deleted between demos while `base` keeps the data, or both can go.
+
+**Rejected:**
+- **Terraform:** multi-cloud and has a large ecosystem, but needs state management and was new to the author. The project only uses AWS.
+- **AWS CDK:** generates CloudFormation from TypeScript. That adds an abstraction layer, and the reviewer would need to read both the CDK code and the synthesized template.
+- **One big stack:** simpler, but the ECR → image → ECS ordering problem would need workarounds, and every app change would risk the data tier.
+- **Nested stacks:** they need an S3 bucket for child templates. Cross-stack exports are simpler to read.
+
+## ADR-021: ECS on Fargate for compute
+
+**Decision:**
+- ECS service on Fargate with 2 tasks across 2 AZs.
+- Each task is 0.25 vCPU / 0.5 GB on ARM64 (Graviton).
+
+**Why:**
+- **Long-running server.** The API is an HTTP server with a MySQL connection pool, which is exactly what a container service is designed to run.
+- **No servers to manage.** There are no EC2 instances to patch, no AMIs to update, and no cluster capacity to scale.
+- **Same image everywhere.** The image tested with `docker compose` is the one that runs in production.
+- **Built-in deploy features.** Rolling deploys, ALB health checks and deployment circuit-breaker rollback come out of the box.
+- **ARM64 is about 20% cheaper.** The Dockerfile already cross-compiles with `GOARCH`.
+
+**Rejected:**
+- **Lambda:** cheaper at near-zero traffic. But Gin would need an adapter, and every concurrent execution opens its own DB connections, which usually means adding RDS Proxy. The rolling-deploy and graceful-shutdown story also wouldn't apply.
+- **ECS on EC2:** cheaper at steady high load, but we would own OS patching, AMIs and capacity providers.
+- **EKS:** the control plane alone is about $73/month, and Kubernetes is far more than one service needs.
+
+## ADR-022: Cost strategy
+
+**Estimate:** about **$73 (≈ ¥11,600) per month** if left running 24/7 in Tokyo (ALB ~$18.5, RDS ~$21, Fargate ARM64 ~$18, public IPv4 ~$14.6, the rest under $2).
+
+**Decision:**
+- **Deploy on demand.** Create the stacks for a demo, then delete them.
+- **Budget alert as a safety net.** The AWS Budgets alert stays at **¥2,000**, which is about 5 days of runtime if a stack is forgotten.
+
+**Already cheap by design:**
+- **No NAT Gateway** saves about $45/month plus data processing charges.
+- **ARM64 Fargate** is about 20% cheaper than x86.
+- **Single-AZ `db.t4g.micro`.**
+- **CloudFront and S3** stay within the free tier at this traffic.
+
+**What dominates the bill:** ALB, RDS, Fargate and public IPv4 cost roughly the same each, around $15–20/month apiece. The ALB and RDS cost the same whether there is traffic or not, which is why deleting the stacks between demos is the main cost control.
+
+**In production:** run Multi-AZ RDS and Fargate Savings Plans or a Compute Savings Plan. A NAT Gateway or VPC endpoints would replace the public task IPs; see the no-NAT ADR in Phase 2.
+
+---
+
+*To be added in later phases:* no NAT Gateway, Secrets Manager, GitHub OIDC, zero-downtime deploys.

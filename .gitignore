@@ -1,0 +1,15 @@
+# Go
+/bin/
+*.test
+coverage.out
+
+# CloudFormation: packaged templates and local parameter overrides
+infra/.packaged/
+infra/*.local.json
+
+# Local env
+.env
+
+# Frontend
+web/node_modules/
+web/dist/

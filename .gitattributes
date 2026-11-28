@@ -1,0 +1,13 @@
+# Store and check out text files with LF on every OS.
+# Scripts, Dockerfiles and SQL run on Linux (containers, CloudShell, CI),
+# where CRLF breaks them ("/bin/bash^M: bad interpreter").
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# Binary files: never touch.
+*.png binary
+*.jpg binary
+*.ico binary
