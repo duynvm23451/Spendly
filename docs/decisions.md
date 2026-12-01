@@ -303,10 +303,7 @@ Each entry gives the context, the decision, the alternatives that were rejected 
 - The hop from CloudFront to the ALB is plain HTTP, because HTTPS on the ALB needs a domain and an ACM certificate.
 - *In production:* use a custom domain, an ACM certificate on the ALB, and set CloudFront's origin protocol to HTTPS only.
 
-**Phase 3 plan for direct ALB access:**
-- The ALB security group will allow only the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing`.
-- A listener rule will require a secret `X-Origin-Verify` header that only CloudFront sends.
-- Together these stop anyone from calling the ALB directly and bypassing CloudFront.
+**Direct ALB access:** the first plan was a public ALB that allows only CloudFront's managed prefix list and checks a secret `X-Origin-Verify` header. Phase 3 replaced it with an **internal ALB behind a CloudFront VPC origin** (ADR-029): an ALB with no public address cannot be called from the internet at all, so neither the prefix list nor the header is needed.
 
 ## ADR-017: S3 + CloudFront hosting details (built in Phase 3)
 
@@ -493,7 +490,7 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 
 | Group | Inbound | Outbound |
 |---|---|---|
-| ALB | from the CloudFront VPC origin (rule added in Phase 3) | 8080 to the ECS group only |
+| ALB | 80 from the two private subnet ranges, where the CloudFront VPC origin lives (ADR-029) | 8080 to the ECS group only |
 | ECS | 8080 from the ALB group only | 443 to anywhere (AWS APIs, no NAT); 3306 to the RDS group |
 | RDS | 3306 from the ECS group only | none |
 
@@ -538,6 +535,95 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 - **ECR:** `ImageTagMutability: IMMUTABLE`, because images are tagged with the git SHA and a tag must never point at different code. `EmptyOnDelete: true`, so deleting the stack does not fail on a non-empty repository. Scan on push is enabled, and a lifecycle rule keeps the last 5 images.
 - **Exports:** VPC, subnets, security groups, DB endpoint, secret ARNs and the ECR URI are exported for the app stack's `Fn::ImportValue`. While an export is in use, CloudFormation refuses to delete or change it, which protects the base stack from being torn down under a running app. Delete the app stack first.
 
+## ADR-028: App stack and the release steps
+
+**Decision:**
+- **A second stack, `spendly-app`** ([infra/app.yaml](../infra/app.yaml)): ECS cluster, task definition, service, internal ALB, S3 bucket and CloudFront. It reads network, secrets and ECR from `spendly-base` with `Fn::ImportValue`.
+- **The image tag is the git commit SHA**, passed as the `ImageTag` parameter. A new tag creates a new task definition revision, and ECS rolls the service to it.
+- **[infra/release.sh](../infra/release.sh)** holds the steps that are not infrastructure: `image` (build and push), `migrate`, `seed`, `web`. Phase 4 runs the same steps from GitHub Actions.
+- **Order of a release:** `image` → `stack.sh app up` → `migrate` → `web`.
+
+**Why two stacks:**
+- **Different lifetimes.** The base holds data and changes rarely. The app changes on every release. A mistake in an app deploy cannot touch RDS.
+- **Smaller change sets.** `app plan` lists only app resources, which makes the preview easy to read before a release.
+
+**Why the image is built for ARM64 on the laptop:** the Dockerfile compiles Go natively and only cross-compiles with `GOARCH`, so building `linux/arm64` on an x86 machine is fast. `--provenance=false` pushes one plain image per tag instead of an image index plus an attestation.
+
+**Why `release.sh image` refuses uncommitted changes:** the tag says "this is commit abc123". With local edits inside, the image would not match the commit, and tags are immutable, so the mistake could not even be overwritten.
+
+**Why migrate runs after `app up`, not before:**
+- Migrate needs the task definition (image, secrets, network) that `app up` creates.
+- The new tasks pass their health check without the new schema, because `/healthz` only pings the DB.
+- So every migration must be **backwards compatible** with the code that is still running (add a column first, remove it in a later release). That is the same rule any rolling deploy needs.
+- *In production:* CI runs migrate as a separate step before switching traffic, with the same expand-then-contract rule.
+
+**Rejected:**
+- **One stack for everything:** deleting or breaking the app would put the database at risk.
+- **`latest` tag:** a task restarted next week would pull different code, and rollback would have no name to roll back to.
+- **Migrating on API start-up:** with 2 tasks, both would run it at once (goose's lock helps, but start-up becomes slow and a failed migration crash-loops the service).
+
+## ADR-029: Internal ALB behind a CloudFront VPC origin
+
+**Decision:**
+- The ALB is `internal`, in the private subnets. It has no public IP addresses.
+- CloudFront reaches it through a **VPC origin** (`AWS::CloudFront::VpcOrigin`). CloudFront places network interfaces in the ALB's subnets and connects over private IPs.
+- The ALB security group accepts port 80 from the **two private subnet ranges** only (`10.0.10.0/24`, `10.0.11.0/24`).
+
+**Why:**
+- **Not reachable from the internet at all.** Nobody can bypass CloudFront, so no secret header or prefix list is needed (this replaces the plan in ADR-016).
+- **Cheaper.** An internet-facing ALB has a public IPv4 address per AZ, billed hourly. VPC origins have no extra charge.
+
+**Why the private subnet ranges, not a security group reference:**
+- CloudFront creates its own security group (`CloudFront-VPCOrigins-Service-SG`) only *after* the VPC origin exists, and CloudFormation cannot reference a group it did not create.
+- The private subnets hold only the ALB, RDS and CloudFront's interfaces. The ECS tasks are in the public subnets, so the subnet ranges mean "CloudFront" in practice.
+
+**Checked before choosing:**
+- Tokyo supports VPC origins except in AZ `apne1-az3`. This account's subnets are in `apne1-az4` and `apne1-az1`.
+- CloudFront creates the `AWSServiceRoleForCloudFrontVPCOrigin` service-linked role on first use.
+
+**Trade-offs:**
+- CloudFront → ALB → task traffic is plain HTTP inside the VPC. The ECS → RDS connection does not enforce TLS either (`require_secure_transport` defaults to `OFF` on RDS MySQL 8.4).
+- *In production:* an ACM certificate on the ALB with an HTTPS listener, and `require_secure_transport=ON` with the RDS CA bundle in the Go driver.
+
+**Rejected:**
+- **Public ALB + CloudFront prefix list + secret header:** more parts, and the ALB stays on the internet.
+- **ALB rule from the whole VPC range:** would also admit the ECS tasks' subnets for no reason.
+
+## ADR-030: ECS service and task settings
+
+| Setting | Value | Why |
+|---|---|---|
+| Size | 0.25 vCPU / 0.5 GB, ARM64 | Smallest Fargate size; Graviton is ~20% cheaper (ADR-021) |
+| `DesiredCount` | parameter: 1 dev, 2 demo, 0 pause | Cost (ADR-022). 2 tasks spread across 2 AZs |
+| Rolling deploy | min 100%, max 200% | The new task must be healthy before the old one stops, so 1 task still has zero downtime |
+| Circuit breaker | on, with rollback | A release whose tasks keep failing goes back to the last working revision by itself |
+| Health check | `/healthz` every 10s, healthy after 2, unhealthy after 3 | Includes a DB ping (ADR-012); a task is in rotation ~20s after start |
+| Grace period | 30s | Ignore health checks while the task boots |
+| Deregistration delay | 30s (default 300s) | API calls take milliseconds; 300s would only slow every deploy |
+| `StopTimeout` | 30s | SIGTERM, then SIGKILL after 30s; the API drains in 20s (ADR-013) |
+| Secrets | `secrets` field: `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` from the DB secret's JSON keys; `JWT_SECRET` from its own secret | Values never appear in the template, the task definition or the console. The app only reads env vars |
+| Roles | execution role only; no task role | ECS itself pulls the image, reads the 2 secrets and writes logs. The Go code never calls AWS, so it gets no AWS permissions |
+| Logs | `awslogs` to `/ecs/spendly`, 7 days | Cost (ADR-022) |
+| Container Insights | off | Extra metrics are billed; ALB metrics and logs are enough here |
+
+**One-off tasks:** `release.sh migrate|seed` call `aws ecs run-task` with the service's task definition and a command override (`/app/migrate`). They get the same image, secrets and network as the API, wait for the task to stop, print its logs, and fail if the exit code is not 0.
+
+## ADR-031: Frontend upload and caching
+
+**Decision** (`release.sh web`, following ADR-017):
+1. `npm ci && npm run build` → `web/dist`.
+2. `assets/*` (hashed names) uploaded with `Cache-Control: public, max-age=31536000, immutable`.
+3. Other files (`hero.jpg`) with a one-day cache.
+4. `index.html` **last**, with `no-cache`, so it never references assets that are not uploaded yet.
+5. Invalidate `/index.html` only.
+
+**Why no `--delete`:** a user who still has the previous `index.html` open keeps loading the previous hashed assets. They are a few hundred KB, and deleting the stack removes them.
+
+**CloudFront details:**
+- **Default behavior (S3):** managed `CachingOptimized` policy, which respects the headers above. The SPA rewrite function runs here only (ADR-017).
+- **`/api/*` behavior (ALB):** managed `CachingDisabled` + `AllViewerExceptHostHeader`. The `Authorization` header may only be forwarded by an origin request policy when caching is off, which is the case here. `https-only` instead of `redirect-to-https`, because a redirected `POST` would lose its body.
+- **Bucket policy:** `s3:GetObject` for `cloudfront.amazonaws.com`, only when `AWS:SourceArn` is this distribution.
+
 ---
 
-*To be added in later phases:* GitHub OIDC, zero-downtime deploys.
+*To be added in later phases:* GitHub OIDC, CI-driven releases.

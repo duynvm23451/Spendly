@@ -3,7 +3,7 @@ Description: >-
   Spendly base stack: the parts that change rarely and hold data.
   VPC across 2 AZs (no NAT Gateway), security groups, RDS MySQL 8.4 LTS,
   Secrets Manager (DB password, JWT secret), ECR, and the cost budget.
-  The app stack (ALB, ECS, CloudFront) imports these values in Phase 3.
+  The app stack (ALB, ECS, CloudFront) imports these values.
 
 Parameters:
   ProjectName:
@@ -159,12 +159,14 @@ Resources:
   #   CloudFront --> ALB (80) --> ECS tasks (8080) --> RDS (3306)
   # Rules that reference another group are separate resources, which avoids
   # a circular dependency between the ALB and ECS groups.
-  # The ALB's inbound rule (from the CloudFront VPC origin) is added in Phase 3,
-  # because that origin and its security group do not exist yet.
+  # The ALB is internal. CloudFront reaches it through a VPC origin, whose
+  # network interfaces sit in the private subnets (next to the ALB), so the
+  # ALB accepts port 80 from the private subnet ranges only (ADR-029).
   # ---------------------------------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
+      # Kept as first deployed: changing a description replaces the group.
       GroupDescription: ALB - inbound from CloudFront only (rule added by the app stack)
       VpcId: !Ref Vpc
       SecurityGroupEgress:
@@ -196,6 +198,29 @@ Resources:
           IpProtocol: "-1"
           CidrIp: 127.0.0.1/32
       Tags: [{ Key: Name, Value: !Sub "${ProjectName}-rds" }]
+
+  # Only the CloudFront VPC origin's network interfaces live in the private
+  # subnets besides the ALB and RDS (ECS tasks are in the public subnets),
+  # so these ranges mean "CloudFront" in practice.
+  AlbFromPrivateSubnetA:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      Description: HTTP from the CloudFront VPC origin (private subnet A)
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: !Select [10, !Cidr [!Ref VpcCidr, 16, 8]]
+
+  AlbFromPrivateSubnetB:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      Description: HTTP from the CloudFront VPC origin (private subnet B)
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: !Select [11, !Cidr [!Ref VpcCidr, 16, 8]]
 
   AlbToEcsEgress:
     Type: AWS::EC2::SecurityGroupEgress

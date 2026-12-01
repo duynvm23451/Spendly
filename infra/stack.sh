@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Create, preview and delete Spendly's CloudFormation stacks.
 #
-#   ./infra/stack.sh base plan     # preview the change set, change nothing
-#   ./infra/stack.sh base up       # create or update the stack, then print its outputs
-#   ./infra/stack.sh base status   # print the outputs of a running stack
-#   ./infra/stack.sh base down     # delete the stack and wait until it is gone
+#   ./infra/stack.sh <base|app> plan     # preview the change set, change nothing
+#   ./infra/stack.sh <base|app> up       # create or update the stack, then print its outputs
+#   ./infra/stack.sh <base|app> status   # print the outputs of a running stack
+#   ./infra/stack.sh <base|app> down     # delete the stack and wait until it is gone
+#
+# Order: base up -> release.sh image -> app up.  Delete in reverse: app down -> base down.
 #
 # Environment:
-#   AWS_PROFILE   which credentials to use (optional; default chain otherwise)
-#   AWS_REGION    defaults to ap-northeast-1
-#   ALERT_EMAIL   required for "base plan|up": where budget alerts go (never committed)
+#   AWS_PROFILE    which credentials to use (optional; default chain otherwise)
+#   AWS_REGION     defaults to ap-northeast-1
+#   ALERT_EMAIL    required for "base plan|up": where budget alerts go (never committed)
+#   IMAGE_TAG      for "app plan|up": image to run; defaults to the current git commit
+#   DESIRED_COUNT  for "app plan|up": number of API tasks (0, 1 or 2); default 1
 set -euo pipefail
 
 STACK_KIND="${1:-}"
@@ -19,10 +23,10 @@ export AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 export AWS_DEFAULT_REGION="$AWS_REGION"
 INFRA_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-usage() { sed -n '2,12p' "$0"; exit 1; }
+usage() { sed -n '2,16p' "$0"; exit 1; }
 
 case "$STACK_KIND" in
-  base) TEMPLATE="$INFRA_DIR/base.yaml" ;;
+  base|app) TEMPLATE="$INFRA_DIR/$STACK_KIND.yaml" ;;
   *) usage ;;
 esac
 STACK_NAME="$PROJECT-$STACK_KIND"
@@ -31,12 +35,15 @@ params() {
   if [[ "$STACK_KIND" == base ]]; then
     : "${ALERT_EMAIL:?set ALERT_EMAIL to the address that should receive budget alerts}"
     echo "AlertEmail=$ALERT_EMAIL"
+  else
+    echo "ImageTag=${IMAGE_TAG:-$(git rev-parse --short HEAD)}"
+    echo "DesiredCount=${DESIRED_COUNT:-1}"
   fi
 }
 
 outputs() {
   aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
-    --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table
+    --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text
 }
 
 echo "stack: $STACK_NAME  region: $AWS_REGION  account: $(aws sts get-caller-identity --query Account --output text)"
@@ -46,16 +53,20 @@ case "$ACTION" in
     # A change set shows every create / modify / replace / delete before anything runs.
     aws cloudformation deploy --template-file "$TEMPLATE" --stack-name "$STACK_NAME" \
       --parameter-overrides $(params) --tags Project="$PROJECT" \
+      --capabilities CAPABILITY_IAM \
       --no-execute-changeset --no-fail-on-empty-changeset >/dev/null
     CS_ID="$(aws cloudformation list-change-sets --stack-name "$STACK_NAME" \
       --query 'reverse(sort_by(Summaries,&CreationTime))[0].ChangeSetId' --output text)"
+    # Plain text, not a table: tables break when run from PowerShell.
+    # Replacement=True means the resource is deleted and re-created.
     aws cloudformation describe-change-set --change-set-name "$CS_ID" \
-      --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output table
+      --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text
     echo "Nothing was changed. Run '$0 $STACK_KIND up' to apply."
     ;;
   up)
     aws cloudformation deploy --template-file "$TEMPLATE" --stack-name "$STACK_NAME" \
       --parameter-overrides $(params) --tags Project="$PROJECT" \
+      --capabilities CAPABILITY_IAM \
       --no-fail-on-empty-changeset
     outputs
     ;;
@@ -63,8 +74,13 @@ case "$ACTION" in
     outputs
     ;;
   down)
+    if [[ "$STACK_KIND" == app ]]; then
+      # S3 refuses to delete a bucket that still holds objects.
+      BUCKET="$PROJECT-web-$(aws sts get-caller-identity --query Account --output text)"
+      aws s3 rm "s3://$BUCKET" --recursive --quiet 2>/dev/null || true
+    fi
     aws cloudformation delete-stack --stack-name "$STACK_NAME"
-    echo "deleting $STACK_NAME (RDS takes ~5-10 minutes)..."
+    echo "deleting $STACK_NAME (base: RDS ~5-10 min; app: CloudFront ~10-15 min)..."
     aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
     echo "$STACK_NAME deleted; nothing from it is billed any more."
     ;;

@@ -25,14 +25,14 @@ flowchart LR
     subgraph aws[AWS ap-northeast-1]
         cf[CloudFront<br/>HTTPS]
         s3[(S3 bucket<br/>private, OAC)]
-        alb[Application<br/>Load Balancer]
 
         subgraph vpc[VPC: 2 AZs]
             subgraph pub[Public subnets]
-                ecs1[ECS Fargate task<br/>Go API]
-                ecs2[ECS Fargate task<br/>Go API]
+                ecs1[ECS Fargate task<br/>Go API, ARM64]
+                ecs2[ECS Fargate task<br/>Go API, ARM64]
             end
             subgraph priv[Private subnets]
+                alb[Internal ALB]
                 rds[(RDS MySQL 8.4)]
             end
         end
@@ -46,7 +46,7 @@ flowchart LR
 
     user --> cf
     cf -- "/*" --> s3
-    cf -- "/api/*" --> alb
+    cf -- "/api/* via VPC origin" --> alb
     alb --> ecs1 & ecs2
     ecs1 & ecs2 --> rds
     sm -. injected at start .-> ecs1 & ecs2
@@ -56,6 +56,7 @@ flowchart LR
 
 How the pieces fit:
 - **One origin.** The browser only talks to CloudFront. CloudFront serves the SPA from S3 and routes `/api/*` to the ALB, so no CORS setup is needed.
+- **The ALB is internal.** CloudFront reaches it through a VPC origin over private IPs, so the ALB has no public address and cannot be called from the internet.
 - **No NAT Gateway, to save cost.** ECS tasks run in public subnets, but their security group only accepts traffic from the ALB. RDS sits in private subnets and accepts connections only from the ECS tasks.
 
 The reasoning behind each choice is in [docs/decisions.md](docs/decisions.md).
@@ -73,7 +74,11 @@ backend/              Go API (Gin), migrations, Dockerfile
   internal/auth       bcrypt + JWT
   migrations          SQL migrations embedded in the binary
 web/                  React + Vite + TypeScript + Tailwind SPA
-infra/                CloudFormation templates (coming in Phase 2–3)
+infra/                CloudFormation templates and deploy scripts
+  base.yaml           VPC, security groups, RDS, secrets, ECR, budget (rarely changes)
+  app.yaml            ECS service, internal ALB, S3, CloudFront (changes every release)
+  stack.sh            plan / up / status / down for either stack
+  release.sh          build + push image, run migrate / seed, upload the SPA
 docs/                 decisions.md (ADRs), explain.md (index EXPLAIN)
 docker-compose.yml    full local stack
 ```
@@ -140,11 +145,37 @@ curl -s "localhost:8080/api/reports/monthly?month=$(date +%Y-%m)" -H "Authorizat
 
 ## Deploy to AWS
 
-*Added in Phase 4.*
+**Requirements:** AWS CLI 2.32+ signed in (`aws login`), Docker running, Git Bash (on Windows), Node.js 22+. Region: `ap-northeast-1`.
+
+Phase 4 runs these steps from GitHub Actions. By hand, from the repo root:
+
+```bash
+ALERT_EMAIL=you@example.com ./infra/stack.sh base up   # ~15 min: VPC, RDS, secrets, ECR, budget
+./infra/release.sh image                               # build linux/arm64, push to ECR as :<git sha>
+./infra/stack.sh app plan                              # preview
+./infra/stack.sh app up                                # ~15-20 min the first time (CloudFront VPC origin)
+./infra/release.sh migrate                             # one-off ECS task: /app/migrate
+./infra/release.sh seed                                # one-off ECS task: /app/seed (demo user)
+./infra/release.sh web                                 # build the SPA, upload to S3, refresh index.html
+./infra/stack.sh app status                            # AppUrl = https://xxxx.cloudfront.net
+```
+
+A later release is `release.sh image`, `stack.sh app up` (rolling deploy to the new tag), `release.sh migrate`, `release.sh web`.
+
+`DESIRED_COUNT=2 ./infra/stack.sh app up` runs one task per AZ for a demo. `DESIRED_COUNT=0` stops the API but keeps everything else.
+
+From PowerShell, run the scripts through Git Bash: `& "C:\Program Files\Git\bin\bash.exe" ./infra/stack.sh app up`. A plain `bash` may start WSL instead, which does not share the Windows AWS sign-in.
 
 ## Destroy
 
-*Added in Phase 4.*
+The app stack imports values from the base stack, so delete it first:
+
+```bash
+./infra/stack.sh app down    # empties the S3 bucket, then deletes; CloudFront takes ~10-15 min
+./infra/stack.sh base down   # deletes RDS (no final snapshot) and everything else
+```
+
+After both, nothing from this project is billed: the S3 bucket and the ECR images are deleted with their stacks.
 
 ## Documentation
 

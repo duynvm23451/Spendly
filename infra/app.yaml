@@ -1,0 +1,348 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Spendly app stack: the parts that run the code and change on every release.
+  ECS Fargate service (ARM64) behind an internal ALB, a private S3 bucket for
+  the SPA, and one CloudFront distribution in front of both:
+    /api/*  -> CloudFront VPC origin -> internal ALB -> ECS tasks
+    /*      -> S3 (Origin Access Control), with a SPA rewrite function
+  Network, secrets, database and ECR come from the base stack (ImportValue).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: spendly
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Must match the base stack's ProjectName (export names use it).
+
+  ImageTag:
+    Type: String
+    AllowedPattern: "^[a-f0-9]{7,40}$"
+    Description: Git SHA of the image in ECR. A new value creates a new task definition revision and a rolling deploy.
+
+  DesiredCount:
+    Type: Number
+    Default: 1
+    AllowedValues: [0, 1, 2]
+    Description: 1 while developing, 2 for demos (one task per AZ), 0 to pause the API.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Logs and the cluster
+  # ---------------------------------------------------------------------------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}"
+      RetentionInDays: 7
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref ProjectName
+      ClusterSettings:
+        - Name: containerInsights
+          Value: disabled # extra CloudWatch metrics are billed; ALB + logs are enough here
+
+  # ---------------------------------------------------------------------------
+  # IAM: the execution role is used by ECS itself (pull the image, read the
+  # secrets, write logs) before the container starts. There is no task role,
+  # because the Go code never calls an AWS API.
+  # ---------------------------------------------------------------------------
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: read-app-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Sub "${ProjectName}-db-secret-arn"
+                  - Fn::ImportValue: !Sub "${ProjectName}-jwt-secret-arn"
+
+  # ---------------------------------------------------------------------------
+  # Task definition: one container, the same image for api / migrate / seed.
+  # migrate and seed are one-off tasks that override the command (release.sh).
+  # ---------------------------------------------------------------------------
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref ProjectName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"    # 0.25 vCPU, the smallest Fargate size
+      Memory: "512" # 0.5 GB
+      RuntimePlatform:
+        CpuArchitecture: ARM64 # Graviton, about 20% cheaper; the image is built for linux/arm64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub
+            - "${RepositoryUri}:${ImageTag}"
+            - RepositoryUri: { "Fn::ImportValue": !Sub "${ProjectName}-ecr-uri" }
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          # SIGTERM first, SIGKILL after 30s. The API drains within 20s (cmd/api).
+          StopTimeout: 30
+          # ECS reads the secrets at task start and passes them as env vars, so
+          # the app only knows env vars (internal/config). "arn:key::" picks one
+          # JSON key; the trailing "::" means latest version.
+          Secrets:
+            - Name: DB_HOST
+              ValueFrom: !Sub
+                - "${Arn}:host::"
+                - Arn: { "Fn::ImportValue": !Sub "${ProjectName}-db-secret-arn" }
+            - Name: DB_NAME
+              ValueFrom: !Sub
+                - "${Arn}:dbname::"
+                - Arn: { "Fn::ImportValue": !Sub "${ProjectName}-db-secret-arn" }
+            - Name: DB_USER
+              ValueFrom: !Sub
+                - "${Arn}:username::"
+                - Arn: { "Fn::ImportValue": !Sub "${ProjectName}-db-secret-arn" }
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - "${Arn}:password::"
+                - Arn: { "Fn::ImportValue": !Sub "${ProjectName}-db-secret-arn" }
+            - Name: JWT_SECRET
+              ValueFrom: { "Fn::ImportValue": !Sub "${ProjectName}-jwt-secret-arn" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+
+  # ---------------------------------------------------------------------------
+  # Internal ALB: private subnets, no public IP, not reachable from the internet.
+  # Plain HTTP: CloudFront terminates HTTPS for viewers (ADR-016).
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-alb"
+      Type: application
+      Scheme: internal
+      Subnets: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-private-subnet-ids" }]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub "${ProjectName}-alb-sg-id"
+      LoadBalancerAttributes:
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-api"
+      TargetType: ip # required for Fargate (awsvpc): each task has its own IP
+      Protocol: HTTP
+      Port: 8080
+      VpcId: { "Fn::ImportValue": !Sub "${ProjectName}-vpc-id" }
+      HealthCheckPath: /healthz # pings the DB too (ADR-012)
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2   # healthy after ~20s
+      UnhealthyThresholdCount: 3 # out of rotation after ~30s
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        # Time the ALB lets in-flight requests finish before ECS stops a task.
+        # API requests take milliseconds; the default 300s only slows deploys.
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------------------
+  # ECS service: tasks in the public subnets with a public IP (no NAT, ADR-023),
+  # but the ECS security group accepts traffic from the ALB only.
+  # ---------------------------------------------------------------------------
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: Listener # the target group must belong to an ALB before ECS registers tasks
+    Properties:
+      ServiceName: api
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      # Ignore ALB health checks for the first 30s while the task boots.
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        # Rolling deploy: start the new task, wait until it is healthy, then
+        # stop the old one, so even 1 task gives zero downtime.
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        # A release whose tasks keep failing is rolled back to the last good one.
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED # outbound to ECR / Secrets Manager / CloudWatch only
+          Subnets: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-public-subnet-ids" }]
+          SecurityGroups:
+            - Fn::ImportValue: !Sub "${ProjectName}-ecs-sg-id"
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 8080
+          TargetGroupArn: !Ref TargetGroup
+      PropagateTags: SERVICE
+
+  # ---------------------------------------------------------------------------
+  # Frontend: private S3 bucket, readable only by this CloudFront distribution.
+  # ---------------------------------------------------------------------------
+  WebBucket:
+    Type: AWS::S3::Bucket
+    # stack.sh empties the bucket before deleting the stack (S3 refuses to
+    # delete a bucket that still has objects).
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub "${ProjectName}-web-${AWS::AccountId}" # bucket names are global
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowThisDistributionOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  # OAC: CloudFront signs its S3 requests with SigV4 (successor of OAI, ADR-017).
+  WebOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-web"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # ---------------------------------------------------------------------------
+  # CloudFront
+  # ---------------------------------------------------------------------------
+  # VPC origin: CloudFront places network interfaces in the ALB's subnets and
+  # reaches the internal ALB over private IPs (ADR-029). Takes ~10 minutes.
+  ApiVpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub "${ProjectName}-alb"
+        Arn: !Ref LoadBalancer
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+
+  # SPA fallback, default (S3) behavior only, so API 404s stay 404 (ADR-017).
+  SpaRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${ProjectName}-spa-rewrite"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Serve index.html for client-side routes such as /expenses
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var lastSegment = request.uri.split('/').pop();
+          // "/expenses" has no file extension, so it is a React route, not a file.
+          if (lastSegment.indexOf('.') === -1) {
+            request.uri = '/index.html';
+          }
+          return request;
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName} web + api"
+        HttpVersion: http2and3
+        DefaultRootObject: index.html
+        Origins:
+          - Id: web
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt WebOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: "" # empty: OAC is used instead of the legacy OAI
+          - Id: api
+            DomainName: !GetAtt LoadBalancer.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt ApiVpcOrigin.Id
+        DefaultCacheBehavior:
+          TargetOriginId: web
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          # Managed-CachingOptimized: honours the Cache-Control headers that
+          # release.sh sets (assets immutable, index.html no-cache).
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt SpaRewriteFunction.FunctionMetadata.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            # https-only, not redirect: a redirected POST would lose its body.
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed-CachingDisabled: every API response is per user.
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # Managed-AllViewerExceptHostHeader: forwards query strings and all
+            # headers, including Authorization (allowed because caching is off).
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+Outputs:
+  AppUrl:
+    Value: !Sub "https://${Distribution.DomainName}"
+  DistributionId:
+    Value: !Ref Distribution
+  WebBucketName:
+    Value: !Ref WebBucket
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  TaskDefinitionArn:
+    Value: !Ref TaskDefinition
+  LogGroupName:
+    Value: !Ref LogGroup
