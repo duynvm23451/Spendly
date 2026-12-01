@@ -635,6 +635,10 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 - It cannot create or change an ALB, a security group, an IAM role or a database. A commit that changes those parts of `app.yaml` fails in CI, and a person applies it with `./infra/stack.sh app up` after reading the change set.
 - That keeps a leaked or misused pipeline to the blast radius of "deploy a different image", which the circuit breaker and a git revert can undo.
 
+**What the first runs taught (least privilege is found, not guessed):**
+- **The `sub` claim format:** this repo uses GitHub's immutable subject (`repo:owner@<id>/name@<id>:...`), not the `repo:owner/name:...` most guides show. Read it with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub` instead of assuming.
+- **CloudFormation acts with the caller's permissions**, and it also *reads* resources that do not change, to resolve `!GetAtt` and Outputs: `iam:GetRole` for `ExecutionRole.Arn`, `elasticloadbalancing:DescribeLoadBalancers` for `LoadBalancer.DNSName`. Each missing read surfaced as `AccessDenied`, and each time the stack rolled back on its own with the old tasks still serving. The policy grew by exactly those read-only actions.
+
 **The `cicd` stack is created once and kept:**
 - IAM roles and OIDC providers cost nothing, and there can be only one GitHub OIDC provider per account.
 - It does **not** import from the base stack (the ECR ARN is built from its name), so the per-session `base down` is never blocked by it.
