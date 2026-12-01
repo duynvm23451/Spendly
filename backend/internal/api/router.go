@@ -43,7 +43,9 @@ type handler struct {
 	logger *slog.Logger
 }
 
-func NewRouter(s Store, tokens *auth.Tokens, logger *slog.Logger) *gin.Engine {
+// corsOrigin is the SPA's origin when it is served from another host (the S3
+// website on AWS); "" when the SPA and the API share one origin (local dev).
+func NewRouter(s Store, tokens *auth.Tokens, logger *slog.Logger, corsOrigin string) *gin.Engine {
 	h := &handler{store: s, tokens: tokens, logger: logger}
 
 	r := gin.New()
@@ -56,15 +58,16 @@ func NewRouter(s Store, tokens *auth.Tokens, logger *slog.Logger) *gin.Engine {
 			logger.ErrorContext(c.Request.Context(), "panic", "error", rec, "path", c.Request.URL.Path)
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		}),
+		cors(corsOrigin), // global, so it also answers preflight OPTIONS for any path
 	)
 	r.NoRoute(func(c *gin.Context) { c.JSON(http.StatusNotFound, gin.H{"error": "not found"}) })
 
-	// /healthz stays at the root: the ALB health check calls the task
-	// directly, not through CloudFront.
+	// /healthz stays at the root, outside /api: it is for the ALB health
+	// check, which calls each task directly, not for the browser.
 	r.GET("/healthz", h.healthz)
 
-	// Everything else lives under /api, because CloudFront routes /api/* to
-	// the ALB and forwards the path unchanged.
+	// Everything else lives under /api: locally the Vite proxy forwards /api/*
+	// to this server, and on AWS the SPA calls <ALB URL>/api/... (ADR-016).
 	apiGroup := r.Group("/api")
 	apiGroup.POST("/auth/register", h.register)
 	apiGroup.POST("/auth/login", h.login)

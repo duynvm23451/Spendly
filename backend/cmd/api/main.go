@@ -58,7 +58,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	router := api.NewRouter(st, auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL), logger)
+	router := api.NewRouter(st, auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL), logger, cfg.CORSAllowedOrigin)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

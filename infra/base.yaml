@@ -3,7 +3,7 @@ Description: >-
   Spendly base stack: the parts that change rarely and hold data.
   VPC across 2 AZs (no NAT Gateway), security groups, RDS MySQL 8.4 LTS,
   Secrets Manager (DB password, JWT secret), ECR, and the cost budget.
-  The app stack (ALB, ECS, CloudFront) imports these values.
+  The app stack (ALB, ECS, S3 website) imports these values.
 
 Parameters:
   ProjectName:
@@ -51,9 +51,9 @@ Parameters:
 Resources:
   # ---------------------------------------------------------------------------
   # Network: one VPC, two AZs, public + private subnets, no NAT Gateway.
-  # Public subnets: ALB-facing ECS tasks (with public IPs to reach ECR,
-  # Secrets Manager and CloudWatch). Private subnets: RDS and, in Phase 3,
-  # the internal ALB. Private subnets have no route to the internet at all.
+  # Public subnets: the ALB, and ECS tasks (with public IPs to reach ECR,
+  # Secrets Manager and CloudWatch). Private subnets: RDS only.
+  # Private subnets have no route to the internet at all.
   # ---------------------------------------------------------------------------
   Vpc:
     Type: AWS::EC2::VPC
@@ -156,18 +156,16 @@ Resources:
 
   # ---------------------------------------------------------------------------
   # Security groups: a chain, each layer accepts only the layer in front of it.
-  #   CloudFront --> ALB (80) --> ECS tasks (8080) --> RDS (3306)
+  #   Internet --> ALB (80) --> ECS tasks (8080) --> RDS (3306)
   # Rules that reference another group are separate resources, which avoids
   # a circular dependency between the ALB and ECS groups.
-  # The ALB is internal. CloudFront reaches it through a VPC origin, whose
-  # network interfaces sit in the private subnets (next to the ALB), so the
-  # ALB accepts port 80 from the private subnet ranges only (ADR-029).
+  # The ALB is the API's public entry point (no CloudFront, ADR-029), so it is
+  # the only group that accepts traffic from the internet, and only on port 80.
   # ---------------------------------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      # Kept as first deployed: changing a description replaces the group.
-      GroupDescription: ALB - inbound from CloudFront only (rule added by the app stack)
+      GroupDescription: ALB - inbound HTTP from the internet, outbound to ECS only
       VpcId: !Ref Vpc
       SecurityGroupEgress:
         - Description: No other egress (the rule to ECS is added below)
@@ -199,28 +197,15 @@ Resources:
           CidrIp: 127.0.0.1/32
       Tags: [{ Key: Name, Value: !Sub "${ProjectName}-rds" }]
 
-  # Only the CloudFront VPC origin's network interfaces live in the private
-  # subnets besides the ALB and RDS (ECS tasks are in the public subnets),
-  # so these ranges mean "CloudFront" in practice.
-  AlbFromPrivateSubnetA:
+  AlbFromInternet:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
       GroupId: !Ref AlbSecurityGroup
-      Description: HTTP from the CloudFront VPC origin (private subnet A)
+      Description: HTTP from anywhere (the ALB is the public API entry point)
       IpProtocol: tcp
       FromPort: 80
       ToPort: 80
-      CidrIp: !Select [10, !Cidr [!Ref VpcCidr, 16, 8]]
-
-  AlbFromPrivateSubnetB:
-    Type: AWS::EC2::SecurityGroupIngress
-    Properties:
-      GroupId: !Ref AlbSecurityGroup
-      Description: HTTP from the CloudFront VPC origin (private subnet B)
-      IpProtocol: tcp
-      FromPort: 80
-      ToPort: 80
-      CidrIp: !Select [11, !Cidr [!Ref VpcCidr, 16, 8]]
+      CidrIp: 0.0.0.0/0
 
   AlbToEcsEgress:
     Type: AWS::EC2::SecurityGroupEgress
@@ -352,7 +337,7 @@ Resources:
       TargetType: AWS::RDS::DBInstance
 
   # ---------------------------------------------------------------------------
-  # Container registry
+  # Container registry for the API image (the SPA is static files on S3).
   # ---------------------------------------------------------------------------
   Repository:
     Type: AWS::ECR::Repository

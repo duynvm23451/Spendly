@@ -7,8 +7,8 @@ import { Budgets } from './pages/Budgets'
 import { Dashboard } from './pages/Dashboard'
 import { Expenses } from './pages/Expenses'
 
-// Client-side routes. On AWS, a CloudFront Function rewrites /expenses etc.
-// to /index.html so a page refresh still loads the app.
+// Client-side routes. On AWS, the S3 website answers unknown paths such as
+// /expenses with its error document, index.html, so a refresh still loads the app.
 export function App() {
   return (
     <BrowserRouter>

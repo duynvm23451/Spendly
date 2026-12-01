@@ -282,30 +282,30 @@ Each entry gives the context, the decision, the alternatives that were rejected 
 
 **Note:** the login page pre-fills the demo account to make the demo easy. A real product would remove that.
 
-## ADR-016: One origin, with the API under `/api/*`
+## ADR-016: API under `/api`; the SPA calls it cross-origin on AWS (CORS)
 
 **Decision:**
-- The browser only ever talks to one origin. CloudFront serves the SPA from S3 and routes `/api/*` to the ALB.
-- **The Go routes live under `/api`,** because CloudFront forwards the path unchanged.
-- **`/healthz` stays at the root,** because the ALB health check calls the task directly, not through CloudFront.
-- **Locally,** the Vite dev server proxies `/api` to `localhost:8080`, which reproduces the same one-origin setup.
+- **The Go routes live under `/api`,** and the SPA builds every URL as `${API_BASE}/api/...` in one place ([web/src/api.ts](../web/src/api.ts)).
+- **Locally:** `API_BASE` is empty. Vite's dev server proxies `/api` to `localhost:8080`, so the SPA and the API are the same origin and no CORS is involved.
+- **On AWS:** the SPA is an S3 website and the API is behind the ALB, so there are **two origins**. `release.sh web` builds the SPA with `VITE_API_URL=http://<alb>`, and the API allows exactly that one origin with CORS (`CORS_ALLOWED_ORIGIN`, set from the bucket's website URL in [infra/app.yaml](../infra/app.yaml)).
+- **`/healthz` stays at the root,** outside `/api`, for the ALB health check.
 
-**Why:**
-- **No CORS:** no preflight `OPTIONS` requests, no `Access-Control-*` headers, and no allowed-origin list to keep in sync between environments.
-- **Free HTTPS:** the default `*.cloudfront.net` certificate gives viewers HTTPS without a custom domain or ACM.
-- **Same paths everywhere:** relative URLs (`/api/...`) work unchanged in dev and prod. There is no API base URL to configure at build time.
+**How the CORS middleware works** ([backend/internal/api/middleware.go](../backend/internal/api/middleware.go)):
+- The browser sends a **preflight** `OPTIONS` before any request with an `Authorization` or JSON `Content-Type` header. The middleware answers it with `204`, the allowed methods, `Authorization, Content-Type` as allowed headers, and `Max-Age: 600` so the browser caches the answer for 10 minutes.
+- Real responses get `Access-Control-Allow-Origin: <the SPA origin>`, otherwise the browser hides them from the JS, including error bodies such as a `401`.
+- Any other origin gets no CORS headers, so browsers block it. `Vary: Origin` is always set.
+- No `Allow-Credentials`: the JWT travels in the `Authorization` header, not in a cookie.
+- It is a small hand-written middleware (tested in `TestCORS`) instead of a library, because there is one origin and a few headers to explain.
+
+**History:** the first design served both from one CloudFront origin, so CORS was not needed at all. CloudFront was not available to the new account, and the SPA moved to an S3 website (ADR-029).
 
 **Rejected:**
-- **Separate domains** (`app.example.com` and `api.example.com`): these need CORS, and every API call from the SPA becomes a cross-origin request.
-- **A CloudFront Function that strips `/api`:** it adds one more moving part, and local paths would differ from production.
+- **`Access-Control-Allow-Origin: *`:** works without credentials, but any website could then call the API from a visitor's browser. Naming the one origin costs nothing.
+- **Hard-coding the ALB URL in the SPA:** the ALB DNS name changes every time the stack is re-created.
 
-**Trade-off and production plan:**
-- The hop from CloudFront to the ALB is plain HTTP, because HTTPS on the ALB needs a domain and an ACM certificate.
-- *In production:* use a custom domain, an ACM certificate on the ALB, and set CloudFront's origin protocol to HTTPS only.
+## ADR-017: S3 + CloudFront hosting details (superseded by ADR-029)
 
-**Direct ALB access:** the first plan was a public ALB that allows only CloudFront's managed prefix list and checks a secret `X-Origin-Verify` header. Phase 3 replaced it with an **internal ALB behind a CloudFront VPC origin** (ADR-029): an ALB with no public address cannot be called from the internet at all, so neither the prefix list nor the header is needed.
-
-## ADR-017: S3 + CloudFront hosting details (built in Phase 3)
+> **Superseded.** The new AWS account was not allowed to create CloudFront resources, and CloudFront was dropped. The SPA is an S3 static website (ADR-029, ADR-031). Kept for the reasoning about cache headers, which the S3 upload still follows.
 
 **Decision:**
 - **Private S3 bucket:** access is granted only to CloudFront, through Origin Access Control (OAC).
@@ -347,8 +347,8 @@ Each entry gives the context, the decision, the alternatives that were rejected 
   - Tokens expire after 24 hours.
 
 **In production:**
-- An `httpOnly; Secure; SameSite=Strict` cookie, which JavaScript cannot read. Because the app is same-origin (ADR-016), this is a small backend change.
-- A Content-Security-Policy header set by a CloudFront response-headers policy.
+- An `httpOnly; Secure` cookie, which JavaScript cannot read. That needs HTTPS and works best with the SPA and the API on one site (a custom domain with both behind it), which is the production plan in ADR-029.
+- A Content-Security-Policy header, set by CloudFront or the web server in front of the SPA.
 - Short-lived access tokens with refresh tokens (ADR-008).
 
 ## ADR-019: Monorepo with sibling `backend/`, `web/`, `infra/`
@@ -381,7 +381,7 @@ docker-compose.yml   runs the whole stack locally
 | Stack | Contents | Changes |
 |---|---|---|
 | `spendly-base` | VPC, subnets, security groups, RDS, secrets, ECR | Rarely; holds the data |
-| `spendly-app` | ALB, ECS, logs, alarm, S3, CloudFront, budget | Often |
+| `spendly-app` | ALB, ECS service, logs, S3 website | Often |
 | `spendly-cicd` | GitHub OIDC provider and deploy role | Once |
 
 Stacks share values (VPC ID, subnet IDs, ECR URI) through `Outputs` with `Export` / `Fn::ImportValue`.
@@ -433,15 +433,15 @@ Stacks share values (VPC ID, subnet IDs, ECR URI) through `Outputs` with `Export
 | Running | ¥/hour |
 |---|---|
 | Base stack only (Phase 2) | ~4.7 |
-| Everything, dev mode (1 task) | ~11.4 |
-| Everything, demo mode (2 tasks) | ~14.1 |
+| Everything, dev mode (1 task) | ~13 |
+| Everything, demo mode (2 tasks) | ~15 |
 
 Every part is already at the smallest size AWS offers: `db.t4g.micro`, 20 GB gp3 (the MySQL minimum), and 0.25 vCPU / 0.5 GB Fargate tasks. So the bill depends on **hours running**, not on sizing.
 
 **Decision:**
 - **Deploy per session, delete after.** `infra/stack.sh … down` deletes everything, RDS included, with no final snapshot (the data is seed data). A 4–5 hour session costs about ¥50–80.
 - **On interview day, create the stacks about 3 hours before**, not 2 days before. Creating everything takes about 15 minutes.
-- **Internal ALB reached through CloudFront VPC origins** (Phase 3). This removes the ALB's two public IPv4 addresses and keeps the ALB off the internet.
+- **The SPA on S3 website hosting:** pennies per month at this traffic, instead of a container running 24/7.
 - **`DesiredCount` parameter:** 1 task while developing, 2 for demos.
 - **Logs kept 7 days, ECR keeps 5 images.**
 - **Guardrails:** a budget with email alerts at 50%, 80% and 100% of the limit, plus a forecast alert (see ADR-026).
@@ -457,7 +457,6 @@ Every part is already at the smallest size AWS offers: `db.t4g.micro`, 20 GB gp3
 - **No NAT Gateway** saves about $45/month plus data processing charges.
 - **ARM64 Fargate** is about 20% cheaper than x86.
 - **Single-AZ `db.t4g.micro`.**
-- **CloudFront and S3** stay within the free tier at this traffic.
 
 **What dominates the bill:** ALB, RDS, Fargate and public IPv4 cost roughly the same each, around $15–20/month apiece. The ALB and RDS cost the same whether there is traffic or not, which is why deleting the stacks between demos is the main cost control.
 
@@ -484,13 +483,13 @@ Every part is already at the smallest size AWS offers: `db.t4g.micro`, 20 GB gp3
 **Decision:** each layer accepts traffic only from the security group in front of it. No rule names an IP range except where AWS services sit outside the VPC.
 
 ```
-CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶ RDS SG
+Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶ RDS SG
                                       └──443──▶ AWS APIs (ECR, Secrets Manager, Logs)
 ```
 
 | Group | Inbound | Outbound |
 |---|---|---|
-| ALB | 80 from the two private subnet ranges, where the CloudFront VPC origin lives (ADR-029) | 8080 to the ECS group only |
+| ALB | 80 from anywhere (it is the API's public entry point, ADR-029) | 8080 to the ECS group only |
 | ECS | 8080 from the ALB group only | 443 to anywhere (AWS APIs, no NAT); 3306 to the RDS group |
 | RDS | 3306 from the ECS group only | none |
 
@@ -538,7 +537,7 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 ## ADR-028: App stack and the release steps
 
 **Decision:**
-- **A second stack, `spendly-app`** ([infra/app.yaml](../infra/app.yaml)): ECS cluster, task definition, service, internal ALB, S3 bucket and CloudFront. It reads network, secrets and ECR from `spendly-base` with `Fn::ImportValue`.
+- **A second stack, `spendly-app`** ([infra/app.yaml](../infra/app.yaml)): ECS cluster, task definition and service, the ALB, and the S3 website bucket. It reads network, secrets and ECR from `spendly-base` with `Fn::ImportValue`.
 - **The image tag is the git commit SHA**, passed as the `ImageTag` parameter. A new tag creates a new task definition revision, and ECS rolls the service to it.
 - **[infra/release.sh](../infra/release.sh)** holds the steps that are not infrastructure: `image` (build and push), `migrate`, `seed`, `web`. Phase 4 runs the same steps from GitHub Actions.
 - **Order of a release:** `image` → `stack.sh app up` → `migrate` → `web`.
@@ -549,7 +548,7 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 
 **Why the image is built for ARM64 on the laptop:** the Dockerfile compiles Go natively and only cross-compiles with `GOARCH`, so building `linux/arm64` on an x86 machine is fast. `--provenance=false` pushes one plain image per tag instead of an image index plus an attestation.
 
-**Why `release.sh image` refuses uncommitted changes:** the tag says "this is commit abc123". With local edits inside, the image would not match the commit, and tags are immutable, so the mistake could not even be overwritten.
+**Why `release.sh image` refuses uncommitted changes in `backend/`:** the tag says "this is commit abc123". With local edits inside, the image would not match the commit, and tags are immutable, so the mistake could not even be overwritten.
 
 **Why migrate runs after `app up`, not before:**
 - Migrate needs the task definition (image, secrets, network) that `app up` creates.
@@ -562,32 +561,31 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 - **`latest` tag:** a task restarted next week would pull different code, and rollback would have no name to roll back to.
 - **Migrating on API start-up:** with 2 tasks, both would run it at once (goose's lock helps, but start-up becomes slow and a failed migration crash-loops the service).
 
-## ADR-029: Internal ALB behind a CloudFront VPC origin
+## ADR-029: No CloudFront: public ALB for the API, S3 website for the SPA
+
+**Context:** Phase 3 first used CloudFront (S3 for the SPA, a VPC origin to an internal ALB). The new AWS account was refused: *"Your account must be verified before you can add new CloudFront resources"*. Rather than wait for AWS Support, CloudFront was dropped.
 
 **Decision:**
-- The ALB is `internal`, in the private subnets. It has no public IP addresses.
-- CloudFront reaches it through a **VPC origin** (`AWS::CloudFront::VpcOrigin`). CloudFront places network interfaces in the ALB's subnets and connects over private IPs.
-- The ALB security group accepts port 80 from the **two private subnet ranges** only (`10.0.10.0/24`, `10.0.11.0/24`).
+- **API:** the ALB is **internet-facing**, in the public subnets, with one HTTP listener on port 80 forwarding to the ECS service. Its security group accepts port 80 from `0.0.0.0/0`; ECS still accepts only the ALB, RDS only ECS.
+- **SPA:** an **S3 bucket with static website hosting**, readable by everyone through a bucket policy (ADR-031).
+- **Two origins, so CORS:** the SPA calls the ALB URL directly, and the API allows the website origin only (ADR-016).
 
-**Why:**
-- **Not reachable from the internet at all.** Nobody can bypass CloudFront, so no secret header or prefix list is needed (this replaces the plan in ADR-016).
-- **Cheaper.** An internet-facing ALB has a public IPv4 address per AZ, billed hourly. VPC origins have no extra charge.
-
-**Why the private subnet ranges, not a security group reference:**
-- CloudFront creates its own security group (`CloudFront-VPCOrigins-Service-SG`) only *after* the VPC origin exists, and CloudFormation cannot reference a group it did not create.
-- The private subnets hold only the ALB, RDS and CloudFront's interfaces. The ECS tasks are in the public subnets, so the subnet ranges mean "CloudFront" in practice.
-
-**Checked before choosing:**
-- Tokyo supports VPC origins except in AZ `apne1-az3`. This account's subnets are in `apne1-az4` and `apne1-az1`.
-- CloudFront creates the `AWSServiceRoleForCloudFrontVPCOrigin` service-linked role on first use.
+**Why S3 website hosting:**
+- **Almost free:** S3 storage and requests for a few hundred KB of files cost cents, where a container serving the same files runs 24/7.
+- **It is the only way to serve S3 files without CloudFront:** an ALB cannot use S3 as a target (its targets are instances, IPs or Lambda functions).
 
 **Trade-offs:**
-- CloudFront → ALB → task traffic is plain HTTP inside the VPC. The ECS → RDS connection does not enforce TLS either (`require_secure_transport` defaults to `OFF` on RDS MySQL 8.4).
-- *In production:* an ACM certificate on the ALB with an HTTPS listener, and `require_secure_transport=ON` with the RDS CA bundle in the Go driver.
+- **No HTTPS anywhere.** S3 website endpoints serve HTTP only, and an ALB certificate needs a domain. Login passwords and JWTs cross the internet in clear text. Acceptable only because all data is demo data.
+- **Public bucket.** It holds only the built HTML/JS/CSS, which every visitor downloads anyway. Public *write* or *list* is not granted, and ACLs stay blocked.
+- **CORS to maintain:** one more piece of config, and the SPA must be built with the ALB URL.
+- **SPA fallback returns status 404:** S3 answers `/expenses` with the error document `index.html`. The page works, but the HTTP status is 404.
+
+**In production:** a domain in Route 53, CloudFront in front of a private S3 bucket (OAC) and of the ALB, HTTPS everywhere, one origin again, as first designed in ADR-016/ADR-017.
 
 **Rejected:**
-- **Public ALB + CloudFront prefix list + secret header:** more parts, and the ALB stays on the internet.
-- **ALB rule from the whole VPC range:** would also admit the ECS tasks' subnets for no reason.
+- **Waiting for AWS Support:** blocks the project for an unknown time.
+- **nginx container behind the same ALB:** keeps one origin and no CORS, but adds a second Fargate task (~¥2/hour) for static files.
+- **Embedding the SPA in the Go binary (`go:embed`):** mixes the frontend build into the API image and couples their releases.
 
 ## ADR-030: ECS service and task settings
 
@@ -608,21 +606,20 @@ CloudFront ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──�
 
 **One-off tasks:** `release.sh migrate|seed` call `aws ecs run-task` with the service's task definition and a command override (`/app/migrate`). They get the same image, secrets and network as the API, wait for the task to stop, print its logs, and fail if the exit code is not 0.
 
-## ADR-031: Frontend upload and caching
+## ADR-031: Uploading the SPA to the S3 website
 
-**Decision** (`release.sh web`, following ADR-017):
-1. `npm ci && npm run build` → `web/dist`.
-2. `assets/*` (hashed names) uploaded with `Cache-Control: public, max-age=31536000, immutable`.
-3. Other files (`hero.jpg`) with a one-day cache.
+**Bucket** ([infra/app.yaml](../infra/app.yaml)):
+- `WebsiteConfiguration`: index document `index.html`, error document `index.html` (React Router handles unknown paths).
+- **Bucket policy:** `s3:GetObject` for `Principal: "*"` on `bucket/*`. No `s3:ListBucket`, so nobody can list the files.
+- **Block Public Access:** `BlockPublicPolicy` and `RestrictPublicBuckets` are off, so the policy above can be public. `BlockPublicAcls` and `IgnorePublicAcls` stay on: access comes from the policy only, never from per-object ACLs.
+
+**Upload** (`release.sh web`, the cache rules from ADR-017):
+1. `npm ci`, then `npm run build` with `VITE_API_URL=<ApiUrl output>`. Vite writes the URL into the JS.
+2. `assets/*` (hashed names): `Cache-Control: public, max-age=31536000, immutable`.
+3. Other files (`hero.jpg`): one-day cache.
 4. `index.html` **last**, with `no-cache`, so it never references assets that are not uploaded yet.
-5. Invalidate `/index.html` only.
 
-**Why no `--delete`:** a user who still has the previous `index.html` open keeps loading the previous hashed assets. They are a few hundred KB, and deleting the stack removes them.
-
-**CloudFront details:**
-- **Default behavior (S3):** managed `CachingOptimized` policy, which respects the headers above. The SPA rewrite function runs here only (ADR-017).
-- **`/api/*` behavior (ALB):** managed `CachingDisabled` + `AllViewerExceptHostHeader`. The `Authorization` header may only be forwarded by an origin request policy when caching is off, which is the case here. `https-only` instead of `redirect-to-https`, because a redirected `POST` would lose its body.
-- **Bucket policy:** `s3:GetObject` for `cloudfront.amazonaws.com`, only when `AWS:SourceArn` is this distribution.
+**Why no `--delete`:** a user who still has the previous `index.html` open keeps loading the previous hashed assets. They are a few hundred KB, and deleting the stack removes them (`stack.sh app down` empties the bucket first, since S3 cannot delete a non-empty bucket).
 
 ---
 
