@@ -43,6 +43,37 @@ func requestLogger(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
+// cors lets the SPA call the API from another origin. On AWS the SPA is an
+// S3 website and the API is behind the ALB: two hosts, so the browser asks
+// first (preflight OPTIONS) and only exposes responses that carry
+// Access-Control-Allow-Origin. Only the one configured origin is allowed.
+// An empty allowedOrigin turns CORS off (local dev is same-origin).
+func cors(allowedOrigin string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if allowedOrigin == "" {
+			c.Next()
+			return
+		}
+		// The answer depends on the Origin header, so caches must key on it.
+		c.Writer.Header().Add("Vary", "Origin")
+		if c.GetHeader("Origin") != allowedOrigin {
+			c.Next() // no CORS headers: the browser blocks the response
+			return
+		}
+		h := c.Writer.Header()
+		h.Set("Access-Control-Allow-Origin", allowedOrigin)
+		if c.Request.Method == http.MethodOptions {
+			// Preflight: answer here; no handler is registered for OPTIONS.
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Max-Age", "600") // browser caches the preflight for 10 min
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	}
+}
+
 // requireAuth checks "Authorization: Bearer <jwt>" and stores the user ID.
 func (h *handler) requireAuth(c *gin.Context) {
 	token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")

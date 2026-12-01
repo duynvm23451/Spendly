@@ -4,7 +4,7 @@
 #   ./infra/release.sh image     # build the API image for linux/arm64 and push it to ECR (tag = git SHA)
 #   ./infra/release.sh migrate   # run /app/migrate as a one-off ECS task and wait for its exit code
 #   ./infra/release.sh seed      # run /app/seed the same way (idempotent demo data)
-#   ./infra/release.sh web       # build the SPA, upload it to S3 and refresh index.html in CloudFront
+#   ./infra/release.sh web       # build the SPA against the ALB URL and upload it to the S3 website
 #
 # First release:  image -> stack.sh app up -> migrate -> seed -> web
 # Later releases: image -> stack.sh app up (rolling deploy) -> migrate -> web
@@ -31,13 +31,31 @@ output() {
     --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
 
+# Builds one image for linux/arm64 and pushes it, unless that tag already exists.
+#   $1 = ECR repository name, $2 = build context (folder with the Dockerfile)
+push_image() {
+  local repo_name="$1" context="$2" uri
+  uri="$(aws ecr describe-repositories --repository-names "$repo_name" \
+    --query 'repositories[0].repositoryUri' --output text)"
+  if aws ecr describe-images --repository-name "$repo_name" --image-ids "imageTag=$TAG" >/dev/null 2>&1; then
+    echo "$uri:$TAG already exists (tags are immutable), skipping"
+    return
+  fi
+  # linux/arm64 because the task definition runs on Graviton.
+  # --provenance=false: push one plain image, not an index with an
+  # attestation, so ECR shows one artifact per tag.
+  docker buildx build --platform linux/arm64 --provenance=false \
+    -t "$uri:$TAG" --push "$context"
+  echo "pushed $uri:$TAG"
+}
+
 # Runs one command from the API image as a one-off Fargate task, with the same
-# network, secrets and logs as the service, and fails if the command fails.
+# network, secrets and logs as the api service, and fails if the command fails.
 run_task() {
   local command="$1"
   local cluster task_def subnets sg task_arn task_id exit_code
   cluster="$(output app ClusterName)"
-  task_def="$(output app TaskDefinitionArn)" # the revision the service runs = same image
+  task_def="$(output app ApiTaskDefinitionArn)" # the revision the service runs = same image
   subnets="$(output base PublicSubnetIds)"
   sg="$(output base EcsSecurityGroupId)"
 
@@ -74,18 +92,9 @@ case "$ACTION" in
       exit 1
     fi
     TAG="$(git -C "$ROOT_DIR" rev-parse --short HEAD)"
-    REPO="$(output base RepositoryUri)"
-    if aws ecr describe-images --repository-name "$PROJECT" --image-ids "imageTag=$TAG" >/dev/null 2>&1; then
-      echo "$REPO:$TAG already exists (tags are immutable), nothing to build"
-      exit 0
-    fi
-    aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
-    # linux/arm64 because the task definition runs on Graviton.
-    # --provenance=false: push one plain image, not an index with an
-    # attestation, so ECR shows one artifact per tag.
-    docker buildx build --platform linux/arm64 --provenance=false \
-      -t "$REPO:$TAG" --push "$ROOT_DIR/backend"
-    echo "pushed $REPO:$TAG"
+    REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+    aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+    push_image "$PROJECT" "$ROOT_DIR/backend"
     echo "next: ./infra/stack.sh app up   (IMAGE_TAG defaults to $TAG)"
     ;;
 
@@ -94,19 +103,17 @@ case "$ACTION" in
 
   web)
     BUCKET="$(output app WebBucketName)"
-    DIST_ID="$(output app DistributionId)"
-    (cd "$ROOT_DIR/web" && npm ci && npm run build)
+    # Vite inlines VITE_API_URL into the JS at build time: the SPA calls
+    # http://<alb>/api/... directly (another origin, allowed by CORS).
+    (cd "$ROOT_DIR/web" && npm ci && VITE_API_URL="$(output app ApiUrl)" npm run build)
     DIST="$ROOT_DIR/web/dist"
-    # Hashed file names never change content: cache for a year (ADR-017).
-    aws s3 sync "$DIST/assets" "s3://$BUCKET/assets" \
-      --cache-control "public, max-age=31536000, immutable"
+    # Hashed file names never change content: cache for a year.
+    aws s3 sync "$DIST/assets" "s3://$BUCKET/assets"       --cache-control "public, max-age=31536000, immutable"
     # Other static files (hero.jpg, ...) keep their names: cache for a day.
-    aws s3 sync "$DIST" "s3://$BUCKET" --exclude "assets/*" --exclude "index.html" \
-      --cache-control "public, max-age=86400"
+    aws s3 sync "$DIST" "s3://$BUCKET" --exclude "assets/*" --exclude "index.html"       --cache-control "public, max-age=86400"
     # index.html last, so it never points at assets that are not uploaded yet.
+    # no-cache: the browser re-checks it on every load and sees a new release.
     aws s3 cp "$DIST/index.html" "s3://$BUCKET/index.html" --cache-control "no-cache"
-    MSYS_NO_PATHCONV=1 aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/index.html" \
-      --query 'Invalidation.Status' --output text
     echo "web deployed: $(output app AppUrl)"
     ;;
 

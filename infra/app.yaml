@@ -1,10 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Spendly app stack: the parts that run the code and change on every release.
-  ECS Fargate service (ARM64) behind an internal ALB, a private S3 bucket for
-  the SPA, and one CloudFront distribution in front of both:
-    /api/*  -> CloudFront VPC origin -> internal ALB -> ECS tasks
-    /*      -> S3 (Origin Access Control), with a SPA rewrite function
+    API: internet-facing ALB -> ECS Fargate service (Go, ARM64)
+    SPA: S3 static website (public bucket), calling the ALB with CORS
   Network, secrets, database and ECR come from the base stack (ImportValue).
 
 Parameters:
@@ -17,13 +15,15 @@ Parameters:
   ImageTag:
     Type: String
     AllowedPattern: "^[a-f0-9]{7,40}$"
-    Description: Git SHA of the image in ECR. A new value creates a new task definition revision and a rolling deploy.
+    Description: >-
+      Git SHA of the API image in ECR. A new value creates a new task
+      definition revision and a rolling deploy.
 
   DesiredCount:
     Type: Number
     Default: 1
     AllowedValues: [0, 1, 2]
-    Description: 1 while developing, 2 for demos (one task per AZ), 0 to pause the API.
+    Description: API tasks. 1 while developing, 2 for demos (one per AZ), 0 to pause.
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -73,13 +73,13 @@ Resources:
                   - Fn::ImportValue: !Sub "${ProjectName}-jwt-secret-arn"
 
   # ---------------------------------------------------------------------------
-  # Task definition: one container, the same image for api / migrate / seed.
+  # API task definition: the same image runs api / migrate / seed.
   # migrate and seed are one-off tasks that override the command (release.sh).
   # ---------------------------------------------------------------------------
-  TaskDefinition:
+  ApiTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
-      Family: !Ref ProjectName
+      Family: !Sub "${ProjectName}-api"
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
       Cpu: "256"    # 0.25 vCPU, the smallest Fargate size
@@ -121,6 +121,10 @@ Resources:
                 - Arn: { "Fn::ImportValue": !Sub "${ProjectName}-db-secret-arn" }
             - Name: JWT_SECRET
               ValueFrom: { "Fn::ImportValue": !Sub "${ProjectName}-jwt-secret-arn" }
+          Environment:
+            # The SPA's origin, the only one allowed by CORS (internal/api/middleware.go).
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !GetAtt WebBucket.WebsiteURL
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -128,24 +132,25 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: api
 
+
   # ---------------------------------------------------------------------------
-  # Internal ALB: private subnets, no public IP, not reachable from the internet.
-  # Plain HTTP: CloudFront terminates HTTPS for viewers (ADR-016).
+  # Internet-facing ALB in the public subnets, plain HTTP (no domain, so no
+  # certificate; ADR-029).
   # ---------------------------------------------------------------------------
   LoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     Properties:
       Name: !Sub "${ProjectName}-alb"
       Type: application
-      Scheme: internal
-      Subnets: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-private-subnet-ids" }]
+      Scheme: internet-facing
+      Subnets: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-public-subnet-ids" }]
       SecurityGroups:
         - Fn::ImportValue: !Sub "${ProjectName}-alb-sg-id"
       LoadBalancerAttributes:
         - Key: routing.http.drop_invalid_header_fields.enabled
           Value: "true"
 
-  TargetGroup:
+  ApiTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
       Name: !Sub "${ProjectName}-api"
@@ -161,7 +166,7 @@ Resources:
       Matcher: { HttpCode: "200" }
       TargetGroupAttributes:
         # Time the ALB lets in-flight requests finish before ECS stops a task.
-        # API requests take milliseconds; the default 300s only slows deploys.
+        # Requests take milliseconds; the default 300s only slows deploys.
         - Key: deregistration_delay.timeout_seconds
           Value: "30"
 
@@ -173,19 +178,19 @@ Resources:
       Protocol: HTTP
       DefaultActions:
         - Type: forward
-          TargetGroupArn: !Ref TargetGroup
+          TargetGroupArn: !Ref ApiTargetGroup
 
   # ---------------------------------------------------------------------------
-  # ECS service: tasks in the public subnets with a public IP (no NAT, ADR-023),
-  # but the ECS security group accepts traffic from the ALB only.
+  # ECS service: tasks in the public subnets with a public IP (no NAT,
+  # ADR-023), but the ECS security group accepts traffic from the ALB only.
   # ---------------------------------------------------------------------------
-  Service:
+  ApiService:
     Type: AWS::ECS::Service
-    DependsOn: Listener # the target group must belong to an ALB before ECS registers tasks
+    DependsOn: Listener # the target group must be attached to the ALB first
     Properties:
       ServiceName: api
       Cluster: !Ref Cluster
-      TaskDefinition: !Ref TaskDefinition
+      TaskDefinition: !Ref ApiTaskDefinition
       LaunchType: FARGATE
       DesiredCount: !Ref DesiredCount
       # Ignore ALB health checks for the first 30s while the task boots.
@@ -208,11 +213,12 @@ Resources:
       LoadBalancers:
         - ContainerName: api
           ContainerPort: 8080
-          TargetGroupArn: !Ref TargetGroup
+          TargetGroupArn: !Ref ApiTargetGroup
       PropagateTags: SERVICE
 
   # ---------------------------------------------------------------------------
-  # Frontend: private S3 bucket, readable only by this CloudFront distribution.
+  # SPA: S3 static website hosting (ADR-029, ADR-031). The bucket is public
+  # read-only; it holds only the built JS/CSS/HTML, nothing secret.
   # ---------------------------------------------------------------------------
   WebBucket:
     Type: AWS::S3::Bucket
@@ -221,11 +227,18 @@ Resources:
     DeletionPolicy: Delete
     Properties:
       BucketName: !Sub "${ProjectName}-web-${AWS::AccountId}" # bucket names are global
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        # React routes like /expenses have no object: S3 answers with
+        # index.html (status 404) and React Router renders the page.
+        ErrorDocument: index.html
+      # Allow a public bucket policy, but keep ACLs blocked: access is granted
+      # by the policy below only, never per object.
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
-        BlockPublicPolicy: true
         IgnorePublicAcls: true
-        RestrictPublicBuckets: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
 
   WebBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -234,115 +247,25 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          - Sid: AllowThisDistributionOnly
+          - Sid: PublicReadForWebsite
             Effect: Allow
-            Principal: { Service: cloudfront.amazonaws.com }
-            Action: s3:GetObject
+            Principal: "*"
+            Action: s3:GetObject # read objects only: no listing, no writes
             Resource: !Sub "${WebBucket.Arn}/*"
-            Condition:
-              StringEquals:
-                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
 
-  # OAC: CloudFront signs its S3 requests with SigV4 (successor of OAI, ADR-017).
-  WebOriginAccessControl:
-    Type: AWS::CloudFront::OriginAccessControl
-    Properties:
-      OriginAccessControlConfig:
-        Name: !Sub "${ProjectName}-web"
-        OriginAccessControlOriginType: s3
-        SigningBehavior: always
-        SigningProtocol: sigv4
-
-  # ---------------------------------------------------------------------------
-  # CloudFront
-  # ---------------------------------------------------------------------------
-  # VPC origin: CloudFront places network interfaces in the ALB's subnets and
-  # reaches the internal ALB over private IPs (ADR-029). Takes ~10 minutes.
-  ApiVpcOrigin:
-    Type: AWS::CloudFront::VpcOrigin
-    Properties:
-      VpcOriginEndpointConfig:
-        Name: !Sub "${ProjectName}-alb"
-        Arn: !Ref LoadBalancer
-        HTTPPort: 80
-        HTTPSPort: 443
-        OriginProtocolPolicy: http-only
-
-  # SPA fallback, default (S3) behavior only, so API 404s stay 404 (ADR-017).
-  SpaRewriteFunction:
-    Type: AWS::CloudFront::Function
-    Properties:
-      Name: !Sub "${ProjectName}-spa-rewrite"
-      AutoPublish: true
-      FunctionConfig:
-        Comment: Serve index.html for client-side routes such as /expenses
-        Runtime: cloudfront-js-2.0
-      FunctionCode: |
-        function handler(event) {
-          var request = event.request;
-          var lastSegment = request.uri.split('/').pop();
-          // "/expenses" has no file extension, so it is a React route, not a file.
-          if (lastSegment.indexOf('.') === -1) {
-            request.uri = '/index.html';
-          }
-          return request;
-        }
-
-  Distribution:
-    Type: AWS::CloudFront::Distribution
-    Properties:
-      DistributionConfig:
-        Enabled: true
-        Comment: !Sub "${ProjectName} web + api"
-        HttpVersion: http2and3
-        DefaultRootObject: index.html
-        Origins:
-          - Id: web
-            DomainName: !GetAtt WebBucket.RegionalDomainName
-            OriginAccessControlId: !GetAtt WebOriginAccessControl.Id
-            S3OriginConfig:
-              OriginAccessIdentity: "" # empty: OAC is used instead of the legacy OAI
-          - Id: api
-            DomainName: !GetAtt LoadBalancer.DNSName
-            VpcOriginConfig:
-              VpcOriginId: !GetAtt ApiVpcOrigin.Id
-        DefaultCacheBehavior:
-          TargetOriginId: web
-          ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods: [GET, HEAD]
-          Compress: true
-          # Managed-CachingOptimized: honours the Cache-Control headers that
-          # release.sh sets (assets immutable, index.html no-cache).
-          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-          FunctionAssociations:
-            - EventType: viewer-request
-              FunctionARN: !GetAtt SpaRewriteFunction.FunctionMetadata.FunctionARN
-        CacheBehaviors:
-          - PathPattern: /api/*
-            TargetOriginId: api
-            # https-only, not redirect: a redirected POST would lose its body.
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            # Managed-CachingDisabled: every API response is per user.
-            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-            # Managed-AllViewerExceptHostHeader: forwards query strings and all
-            # headers, including Authorization (allowed because caching is off).
-            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
 
 Outputs:
   AppUrl:
-    Value: !Sub "https://${Distribution.DomainName}"
-  DistributionId:
-    Value: !Ref Distribution
+    Description: Open this in the browser (the SPA)
+    Value: !GetAtt WebBucket.WebsiteURL
+  ApiUrl:
+    Description: The SPA is built with VITE_API_URL set to this
+    Value: !Sub "http://${LoadBalancer.DNSName}"
   WebBucketName:
     Value: !Ref WebBucket
   ClusterName:
     Value: !Ref Cluster
-  ServiceName:
-    Value: !GetAtt Service.Name
-  TaskDefinitionArn:
-    Value: !Ref TaskDefinition
+  ApiTaskDefinitionArn:
+    Value: !Ref ApiTaskDefinition
   LogGroupName:
     Value: !Ref LogGroup

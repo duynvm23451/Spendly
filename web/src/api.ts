@@ -1,7 +1,12 @@
-// The only place that calls fetch(). Every path is relative (/api/...), so
-// the browser sends it to the same origin: Vite's proxy locally, CloudFront
-// on AWS. Same origin means no CORS configuration anywhere.
+// The only place that calls fetch().
+// API_BASE is set at build time (VITE_API_URL):
+// - local dev: empty, so paths stay relative (/api/...) and Vite's proxy
+//   forwards them to the Go API. Same origin, no CORS.
+// - AWS: the ALB URL, because the SPA is served from the S3 website, another
+//   origin. The API allows that one origin with CORS (ADR-016).
 import type { Budget, Expense, ExpenseInput, MonthlyReport, User } from './types'
+
+const API_BASE: string = import.meta.env.VITE_API_URL ?? ''
 
 const TOKEN_KEY = 'spendly.token'
 
@@ -30,7 +35,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers['Authorization'] = `Bearer ${token}`
 
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(`${API_BASE}/api${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),

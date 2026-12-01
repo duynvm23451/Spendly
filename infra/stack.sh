@@ -80,7 +80,7 @@ case "$ACTION" in
       aws s3 rm "s3://$BUCKET" --recursive --quiet 2>/dev/null || true
     fi
     aws cloudformation delete-stack --stack-name "$STACK_NAME"
-    echo "deleting $STACK_NAME (base: RDS ~5-10 min; app: CloudFront ~10-15 min)..."
+    echo "deleting $STACK_NAME (base: RDS ~5-10 min; app: ~3-5 min)..."
     aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
     echo "$STACK_NAME deleted; nothing from it is billed any more."
     ;;

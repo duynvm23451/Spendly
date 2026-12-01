@@ -18,6 +18,9 @@ import (
 
 func init() { gin.SetMode(gin.TestMode) }
 
+// testOrigin plays the S3 website origin in the CORS tests.
+const testOrigin = "http://web.example"
+
 type testServer struct {
 	t     *testing.T
 	store *fakeStore
@@ -28,7 +31,7 @@ func newTestServer(t *testing.T) *testServer {
 	fs := newFakeStore()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	tokens := auth.NewTokens("test-secret-that-is-at-least-32-bytes", time.Hour)
-	return &testServer{t: t, store: fs, h: NewRouter(fs, tokens, logger)}
+	return &testServer{t: t, store: fs, h: NewRouter(fs, tokens, logger, testOrigin)}
 }
 
 // do sends a request and decodes the JSON response into a map.
@@ -311,4 +314,51 @@ func TestRenameBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCORS(t *testing.T) {
+	s := newTestServer(t)
+	send := func(method, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/expenses", nil)
+		req.Header.Set("Origin", origin)
+		if method == http.MethodOptions {
+			req.Header.Set("Access-Control-Request-Method", "POST")
+			req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+		}
+		rec := httptest.NewRecorder()
+		s.h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("preflight from the SPA origin", func(t *testing.T) {
+		rec := send(http.MethodOptions, testOrigin)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != testOrigin {
+			t.Errorf("Allow-Origin = %q", got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") {
+			t.Errorf("Allow-Headers = %q, must include Authorization", got)
+		}
+	})
+
+	t.Run("real request from the SPA origin", func(t *testing.T) {
+		rec := send(http.MethodGet, testOrigin)
+		if rec.Code != http.StatusUnauthorized { // the route still runs; no token here
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != testOrigin {
+			t.Errorf("Allow-Origin = %q, the browser could not read the 401", got)
+		}
+	})
+
+	t.Run("other origins get no CORS headers", func(t *testing.T) {
+		for _, method := range []string{http.MethodOptions, http.MethodGet} {
+			rec := send(method, "http://evil.example")
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("%s: Allow-Origin = %q, want none", method, got)
+			}
+		}
+	})
 }

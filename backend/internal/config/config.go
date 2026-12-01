@@ -19,6 +19,10 @@ type Config struct {
 	DBName     string
 	JWTSecret  string
 	JWTTTL     time.Duration
+	// CORSAllowedOrigin is the one browser origin allowed to call the API from
+	// another origin: the S3 website on AWS. Empty locally, where the Vite
+	// proxy makes the SPA and the API the same origin, so no CORS is needed.
+	CORSAllowedOrigin string
 }
 
 // Load reads the environment. It returns every problem at once,
@@ -32,6 +36,8 @@ func Load() (Config, error) {
 		DBPassword: os.Getenv("DB_PASSWORD"),
 		DBName:     os.Getenv("DB_NAME"),
 		JWTSecret:  os.Getenv("JWT_SECRET"),
+
+		CORSAllowedOrigin: os.Getenv("CORS_ALLOWED_ORIGIN"),
 	}
 
 	var errs []error

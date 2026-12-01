@@ -3,7 +3,7 @@
 > **日本語の概要**
 > Spendly は、収支の記録とカテゴリ別の月予算管理ができるシンプルな家計簿アプリです。
 > バックエンドは Go (Gin) + MySQL、フロントエンドは React + TypeScript です。
-> AWS の ECS Fargate・RDS・CloudFront 上で動かし、CloudFormation と GitHub Actions (OIDC) で構築・デプロイします。
+> AWS の ECS Fargate・ALB・RDS・S3 上で動かし、CloudFormation と GitHub Actions (OIDC) で構築・デプロイします。
 > アプリはあえて小さく保ち、本番を想定したインフラと CI/CD の設計を重視しています。設計判断は [docs/decisions.md](docs/decisions.md) にまとめています。
 
 Spendly is a small expense tracker with monthly budgets per category. The app is intentionally simple. The focus is on infrastructure and CI/CD that work the way a production system would, with every design decision written down and explained.
@@ -23,30 +23,28 @@ flowchart LR
     user([Browser])
 
     subgraph aws[AWS ap-northeast-1]
-        cf[CloudFront<br/>HTTPS]
-        s3[(S3 bucket<br/>private, OAC)]
+        s3[(S3 static website<br/>SPA: HTML, JS, CSS)]
 
         subgraph vpc[VPC: 2 AZs]
             subgraph pub[Public subnets]
+                alb[Application Load Balancer<br/>HTTP :80]
                 ecs1[ECS Fargate task<br/>Go API, ARM64]
                 ecs2[ECS Fargate task<br/>Go API, ARM64]
             end
             subgraph priv[Private subnets]
-                alb[Internal ALB]
                 rds[(RDS MySQL 8.4)]
             end
         end
 
         sm[Secrets Manager<br/>DB password, JWT secret]
         ecr[ECR]
-        cw[CloudWatch Logs<br/>+ alarm]
+        cw[CloudWatch Logs]
     end
 
     gha[GitHub Actions] -- OIDC: no access keys --> aws
 
-    user --> cf
-    cf -- "/*" --> s3
-    cf -- "/api/* via VPC origin" --> alb
+    user -- "page load" --> s3
+    user -- "/api/* (CORS)" --> alb
     alb --> ecs1 & ecs2
     ecs1 & ecs2 --> rds
     sm -. injected at start .-> ecs1 & ecs2
@@ -55,8 +53,8 @@ flowchart LR
 ```
 
 How the pieces fit:
-- **One origin.** The browser only talks to CloudFront. CloudFront serves the SPA from S3 and routes `/api/*` to the ALB, so no CORS setup is needed.
-- **The ALB is internal.** CloudFront reaches it through a VPC origin over private IPs, so the ALB has no public address and cannot be called from the internet.
+- **Two origins.** The SPA is an S3 static website. It calls the API through the ALB, and the API allows exactly that website origin with CORS.
+- **HTTP only.** There is no domain, so no TLS certificate. All data is demo data (see ADR-029 for the production plan).
 - **No NAT Gateway, to save cost.** ECS tasks run in public subnets, but their security group only accepts traffic from the ALB. RDS sits in private subnets and accepts connections only from the ECS tasks.
 
 The reasoning behind each choice is in [docs/decisions.md](docs/decisions.md).
@@ -76,9 +74,9 @@ backend/              Go API (Gin), migrations, Dockerfile
 web/                  React + Vite + TypeScript + Tailwind SPA
 infra/                CloudFormation templates and deploy scripts
   base.yaml           VPC, security groups, RDS, secrets, ECR, budget (rarely changes)
-  app.yaml            ECS service, internal ALB, S3, CloudFront (changes every release)
+  app.yaml            ALB, ECS service, S3 website bucket (changes every release)
   stack.sh            plan / up / status / down for either stack
-  release.sh          build + push image, run migrate / seed, upload the SPA
+  release.sh          build + push the image, run migrate / seed, upload the SPA
 docs/                 decisions.md (ADRs), explain.md (index EXPLAIN)
 docker-compose.yml    full local stack
 ```
@@ -153,14 +151,14 @@ Phase 4 runs these steps from GitHub Actions. By hand, from the repo root:
 ALERT_EMAIL=you@example.com ./infra/stack.sh base up   # ~15 min: VPC, RDS, secrets, ECR, budget
 ./infra/release.sh image                               # build linux/arm64, push to ECR as :<git sha>
 ./infra/stack.sh app plan                              # preview
-./infra/stack.sh app up                                # ~15-20 min the first time (CloudFront VPC origin)
+./infra/stack.sh app up                                # ~5 min: ALB, ECS service, S3 website
 ./infra/release.sh migrate                             # one-off ECS task: /app/migrate
 ./infra/release.sh seed                                # one-off ECS task: /app/seed (demo user)
-./infra/release.sh web                                 # build the SPA, upload to S3, refresh index.html
-./infra/stack.sh app status                            # AppUrl = https://xxxx.cloudfront.net
+./infra/release.sh web                                 # build the SPA with the ALB URL, upload to S3
+./infra/stack.sh app status                            # AppUrl = http://spendly-web-<account>.s3-website-ap-northeast-1.amazonaws.com
 ```
 
-A later release is `release.sh image`, `stack.sh app up` (rolling deploy to the new tag), `release.sh migrate`, `release.sh web`.
+Commit first: `release.sh image` refuses uncommitted changes in `backend/`, because the tag is the commit SHA. A later release is `release.sh image`, `stack.sh app up` (rolling deploy to the new tag), `release.sh migrate`, `release.sh web`.
 
 `DESIRED_COUNT=2 ./infra/stack.sh app up` runs one task per AZ for a demo. `DESIRED_COUNT=0` stops the API but keeps everything else.
 
@@ -171,11 +169,11 @@ From PowerShell, run the scripts through Git Bash: `& "C:\Program Files\Git\bin\
 The app stack imports values from the base stack, so delete it first:
 
 ```bash
-./infra/stack.sh app down    # empties the S3 bucket, then deletes; CloudFront takes ~10-15 min
+./infra/stack.sh app down    # empties the S3 bucket, then deletes ALB, ECS, bucket; ~3-5 min
 ./infra/stack.sh base down   # deletes RDS (no final snapshot) and everything else
 ```
 
-After both, nothing from this project is billed: the S3 bucket and the ECR images are deleted with their stacks.
+After both, nothing from this project is billed: the ECR images are deleted with the base stack.
 
 ## Documentation
 
