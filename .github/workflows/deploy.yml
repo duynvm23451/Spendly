@@ -1,0 +1,129 @@
+# Continuous deployment: every push to main is tested, then released to AWS.
+#
+#   backend-ci ─┐
+#               ├─▶ deploy: image ─▶ migrate ─▶ rolling deploy ─▶ upload SPA
+#   web-ci ─────┘
+#
+# The deploy job signs in to AWS with OIDC: no AWS keys are stored in GitHub
+# (infra/cicd.yaml, ADR-032). It runs the same scripts a person runs by hand,
+# so a release is the same whether it starts here or on a laptop.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "web/**"
+      - "infra/app.yaml"
+      - "infra/release.sh"
+      - "infra/stack.sh"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time. A newer push waits instead of cancelling, because a
+# deploy stopped halfway (after migrate, before the rollout) is worse than a
+# short queue.
+# The CI workflows have no concurrency block of their own: in a called
+# workflow, github.workflow is the caller's name, so their groups would
+# collide with this one and cancel each other.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  backend:
+    name: backend CI
+    uses: ./.github/workflows/backend-ci.yml
+
+  web:
+    name: web CI
+    uses: ./.github/workflows/web-ci.yml
+
+  deploy:
+    name: release to AWS
+    needs: [backend, web] # nothing reaches AWS unless every test passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The IAM role trusts only jobs in this environment (the token's "sub" is
+    # repo:<owner>/<repo>:environment:production). In GitHub settings the
+    # environment allows the main branch only.
+    environment:
+      name: production
+      url: ${{ steps.result.outputs.app_url }}
+    permissions:
+      contents: read
+      id-token: write # lets the job request a GitHub OIDC token for AWS
+    env:
+      AWS_REGION: ap-northeast-1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: sign in to AWS (OIDC, 1-hour credentials)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+
+      # The stacks exist only while someone is working (ADR-022). If they are
+      # down, there is nothing to deploy to: skip the release, stay green.
+      - name: check the stacks are up
+        id: stacks
+        run: |
+          if aws cloudformation describe-stacks --stack-name spendly-app >/dev/null 2>&1; then
+            echo "up=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "up=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::spendly-app is not running, nothing was deployed. Run ./infra/stack.sh base up and app up first."
+          fi
+
+      # QEMU runs the Alpine stage's RUN (adduser) for arm64; Go itself
+      # cross-compiles natively (backend/Dockerfile).
+      - if: steps.stacks.outputs.up == 'true'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - if: steps.stacks.outputs.up == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - if: steps.stacks.outputs.up == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: build and push the API image (tag = commit)
+        if: steps.stacks.outputs.up == 'true'
+        run: bash infra/release.sh image
+
+      # Before the rollout: the old tasks keep serving while the schema is
+      # extended, and the new tasks start against the schema they expect.
+      - name: migrate the database with the new image
+        if: steps.stacks.outputs.up == 'true'
+        run: bash infra/release.sh migrate
+
+      # New ImageTag -> new task definition revision -> ECS starts new tasks,
+      # waits for their health checks, then stops the old ones. The circuit
+      # breaker rolls back if the new tasks never become healthy.
+      - name: rolling deploy of the API
+        if: steps.stacks.outputs.up == 'true'
+        run: bash infra/stack.sh app up
+
+      # After the API: the new SPA may call endpoints that only the new API has.
+      - name: build and upload the SPA
+        if: steps.stacks.outputs.up == 'true'
+        run: bash infra/release.sh web
+
+      - name: report the URL
+        id: result
+        if: steps.stacks.outputs.up == 'true'
+        run: |
+          url="$(aws cloudformation describe-stacks --stack-name spendly-app \
+            --query "Stacks[0].Outputs[?OutputKey=='AppUrl'].OutputValue" --output text)"
+          echo "app_url=$url" >> "$GITHUB_OUTPUT"
+          echo "### Deployed \`${GITHUB_SHA::7}\`: $url" >> "$GITHUB_STEP_SUMMARY"

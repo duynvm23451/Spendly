@@ -1,0 +1,168 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Spendly CI/CD stack: lets GitHub Actions deploy without any stored AWS keys.
+  GitHub's OIDC provider issues a short-lived token per workflow run; AWS
+  trades it for 1-hour credentials of the deploy role, but only for jobs of
+  one repository running in one GitHub environment (ADR-032).
+  Created once and kept: IAM roles and OIDC providers cost nothing.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: spendly
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+
+  GitHubRepo:
+    Type: String
+    Default: duynvm23451/Spendly
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: owner/name, exactly as GitHub writes it (the token's "sub" claim is case-sensitive).
+
+  GitHubEnvironment:
+    Type: String
+    Default: production
+    Description: Only jobs that declare this GitHub environment may assume the role.
+
+Resources:
+  # One per account for this URL. AWS checks GitHub's certificate against its
+  # own trusted CAs, so no thumbprint is pinned here.
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-github-deploy" # fixed name: the workflow refers to it
+      Description: Assumed by GitHub Actions to deploy Spendly's code
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                # The token was minted for AWS STS ...
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # ... by a job of this repo that runs in this environment.
+                # Without this line, any GitHub repo could assume the role.
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:${GitHubEnvironment}"
+      Policies:
+        # "CI deploys code, people change infrastructure": these permissions
+        # cover a release (new image, migrate, new task definition revision,
+        # rolling deploy, SPA upload) and nothing else. A commit that changes
+        # the ALB, the bucket or IAM fails in CI and must be applied by a
+        # person with ./infra/stack.sh (ADR-032).
+        - PolicyName: deploy-release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # --- push the API image ---------------------------------------
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken # cannot be scoped to a repository
+                Resource: "*"
+              - Sid: EcrPushApiImage
+                Effect: Allow
+                Action:
+                  - ecr:DescribeRepositories
+                  - ecr:DescribeImages
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                # Built from the name, not imported from the base stack: an
+                # import would block deleting the base stack after a session,
+                # while this stack stays forever.
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}"
+
+              # --- update the app stack (ImageTag) ---------------------------
+              - Sid: CloudFormationAppStack
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:ListChangeSets
+                  - cloudformation:GetTemplate
+                  - cloudformation:TagResource
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-app/*"
+              - Sid: CloudFormationReadBaseOutputs
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-base/*"
+              - Sid: CloudFormationTemplateChecks
+                Effect: Allow
+                Action:
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:ValidateTemplate
+                Resource: "*"
+
+              # --- what CloudFormation does on our behalf for a new ImageTag,
+              #     plus the one-off migrate / seed tasks --------------------
+              - Sid: EcsTaskDefinitions
+                Effect: Allow
+                Action: # these actions have no resource-level permissions
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DeregisterTaskDefinition
+                  - ecs:DescribeTaskDefinition
+                Resource: "*"
+              - Sid: EcsTagNewTaskDefinitions
+                Effect: Allow
+                Action: ecs:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    ecs:CreateAction: RegisterTaskDefinition
+              - Sid: EcsRollApiService
+                Effect: Allow
+                Action:
+                  - ecs:UpdateService
+                  - ecs:DescribeServices
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${ProjectName}/api"
+              - Sid: EcsRunMigrateTask
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${ProjectName}-migrate:*"
+              - Sid: EcsWatchTasks
+                Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${ProjectName}/*"
+              # Registering a task definition and running a task both hand the
+              # execution role to ECS. Only that role, and only to ECS tasks.
+              - Sid: PassExecutionRoleToEcs
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-app-ExecutionRole-*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: ReadMigrateLogs
+                Effect: Allow
+                Action: logs:GetLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${ProjectName}:log-stream:*"
+
+              # --- upload the SPA -------------------------------------------
+              - Sid: ListWebBucket
+                Effect: Allow
+                Action: s3:ListBucket # aws s3 sync compares with what is already there
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-web-${AWS::AccountId}"
+              - Sid: UploadWebFiles
+                Effect: Allow
+                Action: s3:PutObject # no DeleteObject: old hashed assets stay (ADR-031)
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-web-${AWS::AccountId}/*"
+
+Outputs:
+  DeployRoleArn:
+    Description: Store as the GitHub repository variable AWS_DEPLOY_ROLE_ARN
+    Value: !GetAtt DeployRole.Arn

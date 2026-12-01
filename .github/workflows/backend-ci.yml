@@ -3,21 +3,16 @@
 # No AWS access is needed, so there are no credentials here at all.
 name: backend-ci
 
-# Runs only when code lands on main (a merge is a push to main), plus a manual button.
+# Called by deploy.yml on every push to main (deploy waits for it to pass),
+# plus a manual button to run it on its own.
 on:
-  push:
-    branches: [main]
-    paths: ["backend/**", ".github/workflows/backend-ci.yml"]
+  workflow_call:
   workflow_dispatch:
 
 # Read-only token: CI never writes to the repo.
 permissions:
   contents: read
 
-# A newer push to the same branch or PR cancels the run still in progress.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:
@@ -109,6 +104,6 @@ jobs:
         with:
           context: backend
           platforms: linux/arm64
-          push: false # CI only checks the image builds; CD (Phase 4) pushes to ECR
+          push: false # CI only checks the image builds; deploy.yml builds and pushes the release
           cache-from: type=gha
           cache-to: type=gha,mode=max

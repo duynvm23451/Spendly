@@ -540,7 +540,7 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 - **A second stack, `spendly-app`** ([infra/app.yaml](../infra/app.yaml)): ECS cluster, task definition and service, the ALB, and the S3 website bucket. It reads network, secrets and ECR from `spendly-base` with `Fn::ImportValue`.
 - **The image tag is the git commit SHA**, passed as the `ImageTag` parameter. A new tag creates a new task definition revision, and ECS rolls the service to it.
 - **[infra/release.sh](../infra/release.sh)** holds the steps that are not infrastructure: `image` (build and push), `migrate`, `seed`, `web`. Phase 4 runs the same steps from GitHub Actions.
-- **Order of a release:** `image` → `stack.sh app up` → `migrate` → `web`.
+- **Order of a release:** `image` → `migrate` → `stack.sh app up` → `web` (GitHub Actions runs this on every push to `main`, ADR-032). The very first release runs `app up` before `migrate`, because migrate copies the app stack's task definition.
 
 **Why two stacks:**
 - **Different lifetimes.** The base holds data and changes rarely. The app changes on every release. A mistake in an app deploy cannot touch RDS.
@@ -550,11 +550,10 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 
 **Why `release.sh image` refuses uncommitted changes in `backend/`:** the tag says "this is commit abc123". With local edits inside, the image would not match the commit, and tags are immutable, so the mistake could not even be overwritten.
 
-**Why migrate runs after `app up`, not before:**
-- Migrate needs the task definition (image, secrets, network) that `app up` creates.
-- The new tasks pass their health check without the new schema, because `/healthz` only pings the DB.
-- So every migration must be **backwards compatible** with the code that is still running (add a column first, remove it in a later release). That is the same rule any rolling deploy needs.
-- *In production:* CI runs migrate as a separate step before switching traffic, with the same expand-then-contract rule.
+**Why migrate runs before `app up` (ADR-009), and how:**
+- The new tasks should start against the schema they expect. The old tasks keep serving meanwhile, so every migration must stay **backward compatible** with the old code (expand first, contract in a later release).
+- At that moment the service's task definition still names the **previous** image, and `run-task` cannot override an image. So `release.sh migrate` copies the service's task definition (same secrets, network, logs), swaps only the image tag, registers it in a separate family `spendly-migrate`, runs it, and deregisters it afterwards. The service's own family `spendly-api` stays managed by CloudFormation alone.
+- A migrate that fails stops the release before any task is replaced.
 
 **Rejected:**
 - **One stack for everything:** deleting or breaking the app would put the database at risk.
@@ -604,7 +603,7 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 | Logs | `awslogs` to `/ecs/spendly`, 7 days | Cost (ADR-022) |
 | Container Insights | off | Extra metrics are billed; ALB metrics and logs are enough here |
 
-**One-off tasks:** `release.sh migrate|seed` call `aws ecs run-task` with the service's task definition and a command override (`/app/migrate`). They get the same image, secrets and network as the API, wait for the task to stop, print its logs, and fail if the exit code is not 0.
+**One-off tasks:** `release.sh migrate|seed` copy the service's task definition into the `spendly-migrate` family with the new image tag (ADR-028), then call `aws ecs run-task` with a command override (`/app/migrate`). They get the same secrets, network and logs as the API, wait for the task to stop, print its logs, and fail if the exit code is not 0.
 
 ## ADR-031: Uploading the SPA to the S3 website
 
@@ -621,6 +620,28 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 
 **Why no `--delete`:** a user who still has the previous `index.html` open keeps loading the previous hashed assets. They are a few hundred KB, and deleting the stack removes them (`stack.sh app down` empties the bucket first, since S3 cannot delete a non-empty bucket).
 
----
+## ADR-032: CI/CD with GitHub Actions and OIDC
 
-*To be added in later phases:* GitHub OIDC, CI-driven releases.
+**Decision:**
+- **One pipeline per push to `main`** ([.github/workflows/deploy.yml](../.github/workflows/deploy.yml)): `backend-ci` and `web-ci` run as reusable workflows, and the `deploy` job starts only when both pass.
+- **The deploy job runs the same scripts as a person:** `release.sh image` → `release.sh migrate` → `stack.sh app up` → `release.sh web`. There is one way to release, tested by hand first.
+- **AWS sign-in through OIDC** ([infra/cicd.yaml](../infra/cicd.yaml)): GitHub gives each job a signed token; AWS STS trades it for 1-hour credentials of the role `spendly-github-deploy`. No access key exists anywhere.
+- **The role trusts one repo and one GitHub environment:** `sub = repo:duynvm23451/Spendly:environment:production`, `aud = sts.amazonaws.com`. The `production` environment only accepts the `main` branch (GitHub setting), so a pull request or another branch cannot deploy.
+- **If the stacks are down** (between sessions, ADR-022), the job notices and skips the release instead of failing.
+- **Concurrency:** one deploy at a time; a newer push waits instead of cancelling, because a deploy stopped between migrate and rollout is worse than a queue.
+
+**"CI deploys code, people change infrastructure":**
+- The role can push to the `spendly` ECR repository, update the `spendly-app` stack, register and deregister task definitions, update the `api` service, run the migrate task, pass only the ECS execution role (and only to ECS), read the migrate logs, and upload to the web bucket (no delete).
+- It cannot create or change an ALB, a security group, an IAM role or a database. A commit that changes those parts of `app.yaml` fails in CI, and a person applies it with `./infra/stack.sh app up` after reading the change set.
+- That keeps a leaked or misused pipeline to the blast radius of "deploy a different image", which the circuit breaker and a git revert can undo.
+
+**The `cicd` stack is created once and kept:**
+- IAM roles and OIDC providers cost nothing, and there can be only one GitHub OIDC provider per account.
+- It does **not** import from the base stack (the ECR ARN is built from its name), so the per-session `base down` is never blocked by it.
+
+**Rejected:**
+- **An IAM user with access keys in GitHub secrets:** long-lived keys that must be rotated and can leak from logs or forks. OIDC credentials expire after one hour.
+- **Trusting `repo:<repo>:*`:** any branch, tag or pull request workflow could deploy.
+- **`AdministratorAccess` or `PowerUserAccess` for the role:** simpler, but a compromised workflow could do anything in the account.
+- **A CloudFormation service role:** lets the pipeline change any resource through CloudFormation. It also makes the app stack depend on that role for deletion. The narrow role above is enough for releases.
+- **Deploying with `aws ecs update-service` directly:** fast, but CloudFormation would no longer know which image runs, and the next `stack.sh app up` would roll it back.
