@@ -12,8 +12,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# BuildKit fills these from --platform (linux/arm64 for ECS, the host's
+# platform for docker compose). No default value: a default such as
+# "=amd64" would override --platform and silently build the wrong binary.
+ARG TARGETOS
+ARG TARGETARCH
 # CGO_ENABLED=0 -> static binary with no libc dependency, so it runs on
 # Alpine (which uses musl, not glibc) without problems.
 # -trimpath and -s -w: reproducible paths, no debug symbols -> smaller binary.
