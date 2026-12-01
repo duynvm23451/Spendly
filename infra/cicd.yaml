@@ -12,11 +12,16 @@ Parameters:
     Default: spendly
     AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
 
-  GitHubRepo:
+  # The repository uses GitHub's immutable subject claims: the token's "sub"
+  # carries the numeric owner and repo IDs next to the names. If the repo were
+  # deleted and someone re-created one with the same name, its ID would differ
+  # and AWS would refuse it. Read it with:
+  #   gh api repos/<owner>/<repo>/actions/oidc/customization/sub  (sub_claim_prefix)
+  GitHubSubjectPrefix:
     Type: String
-    Default: duynvm23451/Spendly
-    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
-    Description: owner/name, exactly as GitHub writes it (the token's "sub" claim is case-sensitive).
+    Default: "repo:duynvm23451@156512370/Spendly@1475135822"
+    AllowedPattern: "^repo:[A-Za-z0-9_.@-]+/[A-Za-z0-9_.@-]+$"
+    Description: The "sub" claim before ":environment:...", exactly as GitHub sends it (case-sensitive).
 
   GitHubEnvironment:
     Type: String
@@ -51,7 +56,7 @@ Resources:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # ... by a job of this repo that runs in this environment.
                 # Without this line, any GitHub repo could assume the role.
-                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:${GitHubEnvironment}"
+                token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:environment:${GitHubEnvironment}"
       Policies:
         # "CI deploys code, people change infrastructure": these permissions
         # cover a release (new image, migrate, new task definition revision,
@@ -147,6 +152,26 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com
+              # CloudFormation resolves "!GetAtt ExecutionRole.Arn" when it
+              # registers a new task definition revision, which reads the role.
+              # Separate from PassRole: iam:PassedToService does not apply here.
+              - Sid: ReadExecutionRole
+                Effect: Allow
+                Action: iam:GetRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-app-ExecutionRole-*"
+              - Sid: EcsReadTags
+                Effect: Allow
+                Action: ecs:ListTagsForResource # read-only; CloudFormation compares tags on update
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${ProjectName}-api:*"
+                  - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${ProjectName}/api"
+              # The stack's ApiUrl output is "!GetAtt LoadBalancer.DNSName":
+              # CloudFormation reads it on every update. Read-only, and ELB
+              # Describe* actions cannot be limited to one load balancer.
+              - Sid: ReadLoadBalancerForOutputs
+                Effect: Allow
+                Action: elasticloadbalancing:DescribeLoadBalancers
+                Resource: "*"
               - Sid: ReadMigrateLogs
                 Effect: Allow
                 Action: logs:GetLogEvents

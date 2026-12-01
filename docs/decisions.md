@@ -626,7 +626,7 @@ Internet ──80──▶ ALB SG ──8080──▶ ECS SG ──3306──▶
 - **One pipeline per push to `main`** ([.github/workflows/deploy.yml](../.github/workflows/deploy.yml)): `backend-ci` and `web-ci` run as reusable workflows, and the `deploy` job starts only when both pass.
 - **The deploy job runs the same scripts as a person:** `release.sh image` → `release.sh migrate` → `stack.sh app up` → `release.sh web`. There is one way to release, tested by hand first.
 - **AWS sign-in through OIDC** ([infra/cicd.yaml](../infra/cicd.yaml)): GitHub gives each job a signed token; AWS STS trades it for 1-hour credentials of the role `spendly-github-deploy`. No access key exists anywhere.
-- **The role trusts one repo and one GitHub environment:** `sub = repo:duynvm23451/Spendly:environment:production`, `aud = sts.amazonaws.com`. The `production` environment only accepts the `main` branch (GitHub setting), so a pull request or another branch cannot deploy.
+- **The role trusts one repo and one GitHub environment:** `sub = repo:duynvm23451@156512370/Spendly@1475135822:environment:production`, `aud = sts.amazonaws.com`. The repo uses GitHub's *immutable subject* format, which adds the owner and repo IDs: a repo deleted and re-created under the same name gets a new ID and is refused. The `production` environment only accepts the `main` branch (GitHub setting), so a pull request or another branch cannot deploy.
 - **If the stacks are down** (between sessions, ADR-022), the job notices and skips the release instead of failing.
 - **Concurrency:** one deploy at a time; a newer push waits instead of cancelling, because a deploy stopped between migrate and rollout is worse than a queue.
 
