@@ -1,19 +1,15 @@
 # Frontend CI: clean install from the lockfile, type-check and production build.
 name: web-ci
 
-# Runs only when code lands on main (a merge is a push to main), plus a manual button.
+# Called by deploy.yml on every push to main (deploy waits for it to pass),
+# plus a manual button to run it on its own.
 on:
-  push:
-    branches: [main]
-    paths: ["web/**", ".github/workflows/web-ci.yml"]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:

@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Create, preview and delete Spendly's CloudFormation stacks.
 #
-#   ./infra/stack.sh <base|app> plan     # preview the change set, change nothing
-#   ./infra/stack.sh <base|app> up       # create or update the stack, then print its outputs
-#   ./infra/stack.sh <base|app> status   # print the outputs of a running stack
-#   ./infra/stack.sh <base|app> down     # delete the stack and wait until it is gone
+#   ./infra/stack.sh <base|app|cicd> plan     # preview the change set, change nothing
+#   ./infra/stack.sh <base|app|cicd> up       # create or update the stack, then print its outputs
+#   ./infra/stack.sh <base|app|cicd> status   # print the outputs of a running stack
+#   ./infra/stack.sh <base|app|cicd> down     # delete the stack and wait until it is gone
 #
-# Order: base up -> release.sh image -> app up.  Delete in reverse: app down -> base down.
+# Per session:  base up -> release.sh image -> app up.  Delete: app down -> base down.
+# cicd:         created once and kept (IAM only, free). It does not depend on the others.
 #
 # Environment:
 #   AWS_PROFILE    which credentials to use (optional; default chain otherwise)
 #   AWS_REGION     defaults to ap-northeast-1
 #   ALERT_EMAIL    required for "base plan|up": where budget alerts go (never committed)
 #   IMAGE_TAG      for "app plan|up": image to run; defaults to the current git commit
-#   DESIRED_COUNT  for "app plan|up": number of API tasks (0, 1 or 2); default 1
+#   DESIRED_COUNT  for "app plan|up": API tasks (0, 1 or 2). Unset = keep the current
+#                  value (1 for a new stack), so a CI deploy never resets a demo to 1.
 set -euo pipefail
 
 STACK_KIND="${1:-}"
@@ -23,23 +25,32 @@ export AWS_REGION="${AWS_REGION:-ap-northeast-1}"
 export AWS_DEFAULT_REGION="$AWS_REGION"
 INFRA_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-usage() { sed -n '2,16p' "$0"; exit 1; }
+usage() { sed -n '2,18p' "$0"; exit 1; }
 
 case "$STACK_KIND" in
-  base|app) TEMPLATE="$INFRA_DIR/$STACK_KIND.yaml" ;;
+  base|app|cicd) TEMPLATE="$INFRA_DIR/$STACK_KIND.yaml" ;;
   *) usage ;;
 esac
 STACK_NAME="$PROJECT-$STACK_KIND"
 
-params() {
-  if [[ "$STACK_KIND" == base ]]; then
-    : "${ALERT_EMAIL:?set ALERT_EMAIL to the address that should receive budget alerts}"
-    echo "AlertEmail=$ALERT_EMAIL"
-  else
-    echo "ImageTag=${IMAGE_TAG:-$(git rev-parse --short HEAD)}"
-    echo "DesiredCount=${DESIRED_COUNT:-1}"
-  fi
-}
+# Parameters passed to "cloudformation deploy". A parameter that is left out
+# keeps its current value on an existing stack, or the template default.
+PARAMS=()
+case "$STACK_KIND" in
+  base)
+    if [[ "$ACTION" == plan || "$ACTION" == up ]]; then
+      : "${ALERT_EMAIL:?set ALERT_EMAIL to the address that should receive budget alerts}"
+      PARAMS+=("AlertEmail=$ALERT_EMAIL")
+    fi
+    ;;
+  app)
+    PARAMS+=("ImageTag=${IMAGE_TAG:-$(git -C "$INFRA_DIR" rev-parse --short HEAD)}")
+    if [[ -n "${DESIRED_COUNT:-}" ]]; then PARAMS+=("DesiredCount=$DESIRED_COUNT"); fi
+    ;;
+esac
+# --parameter-overrides needs at least one value, so only add it when there are some.
+OVERRIDES=()
+if (( ${#PARAMS[@]} )); then OVERRIDES=(--parameter-overrides "${PARAMS[@]}"); fi
 
 outputs() {
   aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
@@ -52,8 +63,8 @@ case "$ACTION" in
   plan)
     # A change set shows every create / modify / replace / delete before anything runs.
     aws cloudformation deploy --template-file "$TEMPLATE" --stack-name "$STACK_NAME" \
-      --parameter-overrides $(params) --tags Project="$PROJECT" \
-      --capabilities CAPABILITY_IAM \
+      "${OVERRIDES[@]}" --tags Project="$PROJECT" \
+      --capabilities CAPABILITY_NAMED_IAM \
       --no-execute-changeset --no-fail-on-empty-changeset >/dev/null
     CS_ID="$(aws cloudformation list-change-sets --stack-name "$STACK_NAME" \
       --query 'reverse(sort_by(Summaries,&CreationTime))[0].ChangeSetId' --output text)"
@@ -65,8 +76,8 @@ case "$ACTION" in
     ;;
   up)
     aws cloudformation deploy --template-file "$TEMPLATE" --stack-name "$STACK_NAME" \
-      --parameter-overrides $(params) --tags Project="$PROJECT" \
-      --capabilities CAPABILITY_IAM \
+      "${OVERRIDES[@]}" --tags Project="$PROJECT" \
+      --capabilities CAPABILITY_NAMED_IAM \
       --no-fail-on-empty-changeset
     outputs
     ;;

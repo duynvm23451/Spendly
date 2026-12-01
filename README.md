@@ -75,8 +75,10 @@ web/                  React + Vite + TypeScript + Tailwind SPA
 infra/                CloudFormation templates and deploy scripts
   base.yaml           VPC, security groups, RDS, secrets, ECR, budget (rarely changes)
   app.yaml            ALB, ECS service, S3 website bucket (changes every release)
-  stack.sh            plan / up / status / down for either stack
+  cicd.yaml           GitHub OIDC provider + least-privilege deploy role (created once)
+  stack.sh            plan / up / status / down for any of the three stacks
   release.sh          build + push the image, run migrate / seed, upload the SPA
+.github/workflows/    backend-ci, web-ci (reusable), deploy (CI then release on push to main)
 docs/                 decisions.md (ADRs), explain.md (index EXPLAIN)
 docker-compose.yml    full local stack
 ```
@@ -145,7 +147,19 @@ curl -s "localhost:8080/api/reports/monthly?month=$(date +%Y-%m)" -H "Authorizat
 
 **Requirements:** AWS CLI 2.32+ signed in (`aws login`), Docker running, Git Bash (on Windows), Node.js 22+. Region: `ap-northeast-1`.
 
-Phase 4 runs these steps from GitHub Actions. By hand, from the repo root:
+### Once: CI/CD access
+
+```bash
+./infra/stack.sh cicd up     # GitHub OIDC provider + deploy role (IAM only, free, kept forever)
+```
+
+Then in GitHub → **Settings**:
+1. **Environments** → **New environment** `production` → *Deployment branches*: **Selected branches** → `main`.
+2. **Secrets and variables** → **Actions** → **Variables** → `AWS_DEPLOY_ROLE_ARN` = the `DeployRoleArn` output.
+
+### Each session: create the stacks and the first release
+
+From the repo root:
 
 ```bash
 ALERT_EMAIL=you@example.com ./infra/stack.sh base up   # ~15 min: VPC, RDS, secrets, ECR, budget
@@ -158,7 +172,11 @@ ALERT_EMAIL=you@example.com ./infra/stack.sh base up   # ~15 min: VPC, RDS, secr
 ./infra/stack.sh app status                            # AppUrl = http://spendly-web-<account>.s3-website-ap-northeast-1.amazonaws.com
 ```
 
-Commit first: `release.sh image` refuses uncommitted changes in `backend/`, because the tag is the commit SHA. A later release is `release.sh image`, `stack.sh app up` (rolling deploy to the new tag), `release.sh migrate`, `release.sh web`.
+Commit first: `release.sh image` refuses uncommitted changes in `backend/`, because the tag is the commit SHA.
+
+### Every later release: push to `main`
+
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) runs backend CI and web CI, then `release.sh image` → `release.sh migrate` → `stack.sh app up` (rolling deploy) → `release.sh web`. If the stacks are down, it skips the release. The same four commands work by hand.
 
 `DESIRED_COUNT=2 ./infra/stack.sh app up` runs one task per AZ for a demo. `DESIRED_COUNT=0` stops the API but keeps everything else.
 
@@ -166,7 +184,7 @@ From PowerShell, run the scripts through Git Bash: `& "C:\Program Files\Git\bin\
 
 ## Destroy
 
-The app stack imports values from the base stack, so delete it first:
+The app stack imports values from the base stack, so delete it first. Keep the `cicd` stack.
 
 ```bash
 ./infra/stack.sh app down    # empties the S3 bucket, then deletes ALB, ECS, bucket; ~3-5 min
