@@ -100,7 +100,7 @@ func (h *handler) healthz(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db unavailable"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "spendly backend is healthy"})
 }
 
 func (h *handler) internalError(c *gin.Context, err error) {
